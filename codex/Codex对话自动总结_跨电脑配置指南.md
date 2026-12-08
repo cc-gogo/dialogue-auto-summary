@@ -25,7 +25,8 @@
 - 压缩前和会话结束时后台总结。手动 Compact 也属于压缩触发；不安装每轮回答结束的 Stop 钩子。
 - 支持手动总结、离线同步标题、失败重试和队列恢复。新增文字不足80字时先累计。
 - 总结使用目标机已有 Codex 服务，会产生额外模型用量；图片只有文件引用时，不会自动识别图片内容。
-- 可选的删除同步：每次打开 Codex 时检查原始记录是否仍存在，缺失就清理本程序登记的对应摘要及缓存。清理不调用模型，不需要计划任务，详见第9节。
+- 开场补总结：每次打开 Codex 时，后台补总结钩子没覆盖到的记录——改名或移动过的、用工具合并或复制出的、从未触发钩子的，以及内容增长了的。合并文件里已经总结过的部分直接复用原摘要，只对新内容调用模型，详见第10节。
+- 可选的删除同步：每次打开 Codex 时检查原始记录是否仍存在，缺失、且内容没有并入其他待总结文件时，清理本程序登记的对应摘要及缓存。清理不调用模型，不需要计划任务，详见第9节。
 
 Markdown 是工作摘要，便于回顾和交接，并非原始对话、代码和附件的完整备份。开启删除同步后，原始记录删除也会带走对应摘要；选择保留模式时，摘要继续作为独立档案保留。
 
@@ -59,7 +60,7 @@ Markdown 是工作摘要，便于回顾和交接，并非原始对话、代码�
 
 1. 建立 PROGRAM_DIR、STATE_DIR、SKILL_DIR 和用户指定的 SUMMARY_DIR。
 2. 从本文附录提取 summary.cjs、schema.json、summary.test.cjs、cleanup.cjs、cleanup.test.cjs、install.cjs、review-hooks.cjs，分别保存到 PROGRAM_DIR。保留代码块中的原文和换行，不把代码围栏写进程序文件。Windows 的 .ps1 文件建议保存为带 BOM 的 UTF-8，保证 Windows PowerShell 5.1 正确识别中文。
-3. 根据附录 config.example.json，在 PROGRAM_DIR 生成真正的 config.json。所有占位符必须替换为目标机实际值。stateDir、codexHome、codexExe、model、timeZone 均来自上一步的环境检查；minChars=80、chunkChars=35000、timeoutMs=180000、maxAttempts=3 可保持默认。
+3. 根据附录 config.example.json，在 PROGRAM_DIR 生成真正的 config.json。所有占位符必须替换为目标机实际值。stateDir、codexHome、codexExe、model、timeZone 均来自上一步的环境检查；minChars=80、chunkChars=35000、timeoutMs=180000、maxAttempts=3、scanLimit=3 可保持默认。
 4. 将 SKILL.template.md 的 {{SUMMARY_DIR}}、{{PROGRAM_DIR}}、{{STATE_DIR}} 替换为实际目录，保存为 SKILL_DIR/SKILL.md。路径以目标机可用形式填写，终端示例按其 shell 调整。
 
 已有同名程序、技能或 hooks.json 时先读取，保留其他功能并备份将要修改的文件。已有摘要和状态时，不直接切换 summaryDir 或删除历史状态；若确需迁移，需同步文件位置与状态中的 file 路径。不要清空用户现有的 config.toml、hooks.json 或其他技能。
@@ -74,7 +75,7 @@ node "<PROGRAM_DIR>/install.cjs"
 
 install.cjs 会读取刚生成的 config.json，将 PreCompact、SessionEnd 和 SessionStart 合并写入目标机 CODEX_HOME/hooks.json；已有文件会先备份。注册后检查没有重复安装同一脚本，也检查 config.toml 的内联 hooks 中没有另一套重复定义。重复运行安装脚本不应增加同样的条目。
 
-注册结果应当只有本功能的三个事件：PreCompact 超时5秒、SessionEnd 超时3秒、SessionStart 超时3秒。三个超时都仅用于保存任务和派发后台进程，不是模型运行时间。SessionStart 只派发孤儿摘要清理并立即返回，不产生总结。命令中的 node 和脚本路径必须在实际 hook 环境中可用；含空格的路径需要正确引用，必要时按目标机 shell 调整 command/commandWindows。不能只在当前终端跑得通就断定桌面端能执行。
+注册结果应当只有本功能的三个事件：PreCompact 超时5秒、SessionEnd 超时3秒、SessionStart 超时3秒。三个超时都仅用于保存任务和派发后台进程，不是模型运行时间。SessionStart 只派发一个后台进程并立即返回：它负责孤儿摘要清理（按开关）和开场补总结（第10节），不总结当前正在打开的会话。命令中的 node 和脚本路径必须在实际 hook 环境中可用；含空格的路径需要正确引用，必要时按目标机 shell 调整 command/commandWindows。不能只在当前终端跑得通就断定桌面端能执行。
 
 ## 5. 在用户信任钩子之前，先完成可复核的验收
 
@@ -134,7 +135,7 @@ SessionEnd 在正常结束会话时触发；仅切换聊天不会立刻触发。
 
 - 在兼容的本地聊天里说“总结当前对话”，或使用 $dialogue-summary。
 - 说“同步摘要标题”，只更新文件名、正文标题与索引，不调用模型。
-- 日常自动触发只覆盖压缩前和会话结束；也支持指定 UUID 手动补总结。
+- 日常自动触发覆盖压缩前和会话结束；改名、合并或漏掉的记录在下次打开 Codex 时补总结；也支持指定 UUID 手动补总结。
 - 查历史摘要先读 SUMMARY_DIR/INDEX.md；状态及日志在 STATE_DIR。
 - 若明确启用删除同步，日常删除原始记录后无需额外指令；下次打开 Codex 时自动检查。只归档聊天会保留摘要。查询、暂停和故障排查见第9节。
 - 若后续 Codex 升级改变 transcript 格式，先适配解析器并重新验收。不要修改或删除原始会话记录。
@@ -161,8 +162,9 @@ SessionEnd 在正常结束会话时触发；仅切换聊天不会立刻触发。
 每次检查递归读取 `CODEX_HOME/sessions` 和 `CODEX_HOME/archived_sessions`。符合以下条件才清理：
 
 1. 对应摘要已有本程序登记的会话状态。
-2. 两个源目录都找不到该完整 UUID，状态中记录的原始文件路径也已不存在。
-3. 加锁后再次扫描仍缺失，并且摘要路径、完整会话 ID 和文件归属校验通过。
+2. 状态中记录的原始文件路径已不存在，两个源目录里也没有其他未被登记、且开头就是该会话的文件（改名或移动后的文件会被认回来）。
+3. 该会话已总结的内容没有整段出现在任何待总结的文件里。若已经并入一个还没总结的合并文件，本次返回 `waiting` 先保留，等合并文件复用了这部分摘要后再删。
+4. 加锁后再次扫描仍缺失，并且摘要路径、完整会话 ID 和文件归属校验通过。
 
 清理范围如下：
 
@@ -211,7 +213,7 @@ node "<PROGRAM_DIR>/install.cjs"
 '{"hook_event_name":"SessionStart"}' | node "<PROGRAM_DIR>/summary.cjs" --hook
 ```
 
-然后检查 `STATE_DIR/summary.log` 末尾出现 `cleanup_check status=checked deleted=<数字> scanned=<数字>` 一行，说明清理逻辑已被正确调用。`scanned` 应等于已登记的摘要数量。
+然后检查 `STATE_DIR/summary.log` 末尾出现 `cleanup_check status=checked deleted=<数字> waiting=<数字> scanned=<数字>` 和 `scan_check queued=<数字> pending=<数字>` 两行，说明清理和开场补总结都已被正确调用。`scanned` 应等于已登记的摘要数量。`queued` 大于0时，这次模拟会真实补总结，会使用模型额度。
 
 再确认开关和目录：
 
@@ -238,7 +240,8 @@ node "<PROGRAM_DIR>/summary.cjs" --cleanup-missing
 | 返回状态 | 含义 |
 |---|---|
 | `disabled` | 自动清理开关未开启，本次没有清理 |
-| `retained` | 找到原始记录，保留摘要 |
+| `retained` | 找到原始记录（包括改名或移动后的文件），保留摘要 |
+| `waiting` | 原始记录已删除，但内容已并入待总结的合并文件；等它复用后再删 |
 | `would-delete` | 预览判断原始记录已缺失；正式执行仍会加锁复查 |
 | `deleted` | 已清理该会话的对应摘要和可关联缓存 |
 
@@ -246,7 +249,7 @@ node "<PROGRAM_DIR>/summary.cjs" --cleanup-missing
 
 ### 9.5 暂停、保留和恢复
 
-要保留之后的摘要，将 `config.json` 中的 `autoDeleteMissingTranscripts` 改为 `false`。`SessionStart` 钩子仍会触发，但立即返回，不做任何删除。要彻底停止触发，从 `CODEX_HOME/hooks.json` 里移除 `SessionStart` 那一项。
+要保留之后的摘要，将 `config.json` 中的 `autoDeleteMissingTranscripts` 改为 `false`。`SessionStart` 钩子仍会触发并照常做开场补总结（第10节），但不做任何删除。要连补总结也停掉，把 `scanLimit` 设为 `0`；要彻底停止触发，从 `CODEX_HOME/hooks.json` 里移除 `SessionStart` 那一项。
 
 配置为 `false` 时，手动执行 `--cleanup-missing` 同样返回 `disabled`；不要把「钩子还在」误当作「清理还开着」。
 
@@ -260,9 +263,37 @@ node "<PROGRAM_DIR>/summary.cjs" --cleanup-missing
 2. 从本文附录更新 `summary.cjs`、`summary.test.cjs`、`cleanup.cjs`、`cleanup.test.cjs`、`install.cjs`。主程序必须更新，因为它包含 `SessionStart` 分支和新的 `--cleanup-run` 入口。
 3. 在原 `config.json` 合并 `autoDeleteMissingTranscripts` 字段，保留模型、服务、已有目录和其他设置；不要拿示例配置覆盖原文件。旧版的 `missingTranscriptGraceMs` 已不再使用，可以删掉。
 4. 在原手动技能中补充删除同步的使用规则，可参考附录 `SKILL.template.md`，保留已填写的本机路径。只更新已有 hook 的脚本内容时，不重新注册重复钩子；按实际客户端的信任提示处理。
-5. 执行语法检查和两组临时目录测试，再按9.3节预览、注册钩子并模拟一次 `SessionStart` 验收。当前附录共36项测试，其中12项覆盖删除同步；以目标机测试输出为准，失败时先修复，不跳过。
+5. 执行语法检查和两组临时目录测试，再按9.3节预览、注册钩子并模拟一次 `SessionStart` 验收。当前附录共42项测试，其中18项覆盖删除同步和开场补总结；以目标机测试输出为准，失败时先修复，不跳过。
 
 向用户交付时说明实际保存目录、删除保留规则、清理触发时机（下次打开 Codex）及实际验证结果。明确区分“已清理”“原始记录仍存在，未清理”和“钩子未被信任或该版本不支持 SessionStart”，不要把其他机器的测试或本机用户的配置选择当作目标机已完成。
+
+## 10. 改名、合并和漏掉的记录：开场补总结
+
+钩子只在会话压缩或结束时触发。用户自己改名、移动、用工具把几份 `.jsonl` 合并成一份，或某些会话从未触发过钩子时，这些记录不会被总结。`SessionStart` 派发的后台进程会顺带补上。
+
+### 10.1 怎么认记录
+
+- 记录身份看文件内容里的第一条 `session_meta.id`，不看文件名，所以改名、换目录都能认回来，摘要跟着走，不重新调用模型。
+- 文件名不是 Codex 默认的 `rollout-*.jsonl` 时，把文件名当作摘要标题，优先于侧栏标题和模型标题。
+- 一份文件开头的会话已经被另一份现存文件登记过（例如用"生成新文件"方式合并，母文件还在），这份文件单独登记为"合并或复制出的记录"：状态里 `derived=true`，摘要的"对话 ID"是程序生成的识别 ID，另有一行注明它来自哪个会话。
+
+### 10.2 合并文件如何复用摘要
+
+合并文件里每出现一段 `session_meta`，程序就检查这段会话是否已经总结过：已登记的状态记录了总结到的字节位置和该位置前 1 KiB 的摘要值，二者在合并文件里对得上，就把那份摘要的各段原样复制过来（段标题后加"·来自「原标题」"），跳过这段内容。只有没对上的部分才分块交给模型。追加到母文件的情况同理：母文件原有部分按原游标继续，追加进来的会话逐段复用。
+
+### 10.3 时机、数量和命令
+
+- 每次打开 Codex 补最多 `scanLimit` 个文件（`config.json` 可选字段，默认3）。改名后的原记录优先，其余按修改时间从新到旧。
+- 最近10分钟内还在写入的文件先跳过，那通常是正在进行的会话，由它自己的钩子处理。
+- 内容太少不够总结的文件记入 `STATE_DIR/scanned.json`，大小不变就不再重读。
+- 补完后再做一次删除检查，已被合并文件复用的旧摘要在同一次启动里清掉（需开启 `autoDeleteMissingTranscripts`）。
+
+```text
+node "<PROGRAM_DIR>/summary.cjs" --scan       # 只预览待补的文件及原因
+node "<PROGRAM_DIR>/summary.cjs" --scan-all   # 一次补完全部，会使用模型额度
+```
+
+`--scan` 的 `reason` 取值：`改名或移动后的原记录`、`合并或复制出的新文件`、`还没有总结`、`有新增内容`；`thisRun` 表示下一次打开 Codex 时会不会处理它。
 
 ## 官方参考
 
@@ -313,7 +344,8 @@ function config(file = path.join(__dirname, 'config.json')) {
   }
   if (!c.model || !Number.isInteger(c.chunkChars) || c.chunkChars < 1000 ||
       !Number.isInteger(c.minChars) || c.minChars < 1 || !Number.isInteger(c.timeoutMs) || c.timeoutMs < 1000 ||
-      !Number.isInteger(c.maxAttempts) || c.maxAttempts < 1) throw Error('Invalid model/size/timeout configuration');
+      !Number.isInteger(c.maxAttempts) || c.maxAttempts < 1 ||
+      (c.scanLimit !== undefined && (!Number.isInteger(c.scanLimit) || c.scanLimit < 0))) throw Error('Invalid model/size/timeout configuration');
   c.configFile = path.resolve(file);
   for (const dir of ['jobs', 'failed', 'sessions', 'staging', 'locks', 'work']) {
     fs.mkdirSync(path.join(c.stateDir, dir), { recursive: true });
@@ -371,10 +403,69 @@ function readMeta(file) {
 }
 function locateSession(c, id) {
   if (!UUID.test(id || '')) throw Error('A full Codex session UUID is required; no latest-session guessing.');
-  const matches = ['sessions', 'archived_sessions'].flatMap(dir => walkFiles(path.join(c.codexHome, dir)))
-    .filter(file => path.basename(file).includes(id));
-  for (const file of matches) { if (readMeta(file).id === id) return file; }
+  const all = ['sessions', 'archived_sessions'].flatMap(dir => walkFiles(path.join(c.codexHome, dir)));
+  for (const file of all.filter(f => path.basename(f).includes(id))) { if (readMeta(file).id === id) return file; }
+  // Renamed records keep their session_meta; match by content, never by recency.
+  for (const file of all.filter(f => !path.basename(f).includes(id))) {
+    try { if (readMeta(file).id === id) return file; } catch {}
+  }
   throw Error('Session record not found: ' + id);
+}
+
+// A file name the user chose (not Codex's rollout-*.jsonl) is used as the summary title.
+function customName(file) {
+  const base = path.basename(String(file || ''));
+  return /^rollout-.+\.jsonl$/i.test(base) ? '' : base.replace(/\.jsonl$/i, '');
+}
+// Hooks may report extended-length paths (\\?\C:\...); compare them as ordinary paths.
+const normPath = f => {
+  const p = path.resolve(String(f).replace(/^\\\\\?\\UNC\\/i, '\\\\').replace(/^\\\\\?\\/, ''));
+  return process.platform === 'win32' ? p.toLowerCase() : p;
+};
+function fileExists(f) { try { return !!f && fs.statSync(f).isFile(); } catch { return false; } }
+// Digest of the 1 KiB before offset: proves a byte prefix is unchanged without storing it.
+// span = the original record's own length, so a record shorter than 1 KiB embedded later in a
+// merged file is compared over the same bytes.
+function digestBefore(file, offset, span = offset) {
+  if (!offset) return '';
+  const fd = fs.openSync(file, 'r');
+  try {
+    const len = Math.min(offset, span, 1024), buf = Buffer.alloc(len);
+    if (fs.readSync(fd, buf, 0, len, offset - len) !== len) return '';
+    return digest(buf);
+  } finally { fs.closeSync(fd); }
+}
+// Byte offsets of session_meta records in [start, end): merged files contain one per source session.
+async function sessionMetaOffsets(file, start = 0, end) {
+  const size = fs.statSync(file).size, limit = Math.min(end === undefined ? size : end, size);
+  const found = [];
+  if (limit <= start) return found;
+  let pending = Buffer.alloc(0), lineStart = start;
+  for await (const chunk of fs.createReadStream(file, { start, end: limit - 1 })) {
+    const data = pending.length ? Buffer.concat([pending, chunk]) : chunk;
+    let from = 0, nl;
+    while ((nl = data.indexOf(10, from)) >= 0) {
+      const line = data.subarray(from, nl);
+      if (line.includes('"session_meta"')) {
+        try { const r = JSON.parse(line.toString('utf8').replace(/^﻿/, '')); if (r.type === 'session_meta' && r.payload && UUID.test(r.payload.id || '')) found.push({ offset: lineStart, id: r.payload.id }); } catch {}
+      }
+      lineStart += nl - from + 1; from = nl + 1;
+    }
+    pending = Buffer.from(data.subarray(from));
+  }
+  return found;
+}
+function loadStates(c) {
+  const dir = path.join(c.stateDir, 'sessions');
+  return fs.readdirSync(dir).filter(n => n.endsWith('.json') && UUID.test(n.slice(0, -5)))
+    .map(n => readJson(path.join(dir, n), null)).filter(Boolean);
+}
+// Files checked but too small to summarize, so startup scans do not re-read them forever.
+function markScanned(c, file, size) {
+  const f = path.join(c.stateDir, 'scanned.json');
+  const data = readJson(f, {});
+  if ((data[normPath(file)] || 0) >= size) return;
+  data[normPath(file)] = size; writeJson(f, data);
 }
 
 function readThreadTitle(c, id) {
@@ -654,11 +745,11 @@ function ownsSummary(file, id) {
   if (!fs.existsSync(file)) return false;
   return fs.readFileSync(file, 'utf8').split(/\r?\n/).includes('- 对话 ID：' + id);
 }
-function chooseSummaryFile(c, meta, title) {
-  for (const suffix of [meta.id.slice(0, 8), meta.id]) {
+function chooseSummaryFile(c, meta, title, key = meta.id) {
+  for (const suffix of [key.slice(0, 8), key]) {
     const file = path.resolve(c.summaryDir, outputName(meta, title, c.timeZone, suffix));
     if (!isWithin(file, c.summaryDir)) throw Error('Summary target is outside configured directory');
-    if (!fs.existsSync(file) || ownsSummary(file, meta.id)) return file;
+    if (!fs.existsSync(file) || ownsSummary(file, key)) return file;
   }
   throw Error('Summary filename is occupied by another file; nothing overwritten.');
 }
@@ -693,7 +784,9 @@ async function syncTitles(c, id) {
     if (!UUID.test(sid)) continue;
     results.push(await withLock(path.join(c.stateDir, 'locks', sid + '.lock'), async () => {
       const state = readJson(path.join(c.stateDir, 'sessions', name));
-      if (state.sessionId !== sid || state.meta.id !== sid) throw Error('State/session ID mismatch');
+      if (state.sessionId !== sid || (state.meta.id !== sid && !state.derived)) throw Error('State/session ID mismatch');
+      // Merged copies and user-named files keep their own titles; the sidebar names the original session.
+      if (state.derived || customName(state.transcript)) return { status: 'unchanged', sessionId: sid, title: state.title, file: state.file };
       const title = readThreadTitle(c, sid);
       if (!title) return { status: 'unchanged', sessionId: sid, title: state.title, file: state.file };
       const file = chooseSummaryFile(c, state.meta, title);
@@ -720,8 +813,9 @@ function renderMarkdown(state, c) {
   const meta = state.meta;
   const header = ['# ' + state.title, '', '- 项目：' + projectTag(meta.cwd), '- 工作目录：`' + (meta.cwd || '') + '`',
     '- 对话 ID：' + state.sessionId, '- 原始记录：[' + path.basename(state.transcript) + '](<' + state.transcript.replace(/\\/g, '/') + '>)',
+    ...(state.derived ? ['- 记录类型：合并或复制出的记录，开头来自会话 ' + meta.id + '；上面的 ID 只用于总结识别'] : []),
     '- 开始时间：' + fmtTime(meta.timestamp, c.timeZone),
-    '- 恢复命令：`' + restoreCommand(meta.cwd, state.sessionId) + '`',
+    '- 恢复命令：`' + restoreCommand(meta.cwd, meta.id) + '`',
     '- 总结模型：`' + c.model + '`（' + c.reasoningEffort + '）', '', '## 概览', '', state.overview];
   if (state.files.length) header.push('', '## 涉及文件', '', ...state.files.map(f => '- `' + f + '`'));
   for (const s of state.sections) {
@@ -750,91 +844,180 @@ async function rebuildIndex(c) {
   });
 }
 
+// Plan [start, limit): byte ranges already summarized under another record (a session merged
+// into this file, or the original this copy was made from) are reused; only gaps go to the model.
+// A range is reused only when its session_meta starts it and the stored 1 KiB digest matches.
+async function planSegments(c, file, start, limit, selfKey) {
+  const states = loadStates(c).filter(s => s.sessionId !== selfKey && s.parserVersion === PARSER_VERSION &&
+    s.cursor && s.cursor.offset > 0 && s.cursor.anchor && s.file && fs.existsSync(s.file) && Array.isArray(s.sections));
+  const segs = [];
+  let pos = start;
+  if (states.length) {
+    for (const m of await sessionMetaOffsets(file, start, limit)) {
+      if (m.offset < pos) continue;
+      let best = null;
+      for (const s of states) {
+        if (s.meta.id !== m.id || m.offset + s.cursor.offset > limit) continue;
+        if (best && s.cursor.offset <= best.cursor.offset) continue;   // prefer the longest covered range
+        if (digestBefore(file, m.offset + s.cursor.offset, s.cursor.offset) === s.cursor.anchor) best = s;
+      }
+      if (!best) continue;
+      if (m.offset > pos) segs.push({ type: 'gap', from: pos, to: m.offset });
+      segs.push({ type: 'reuse', state: best, from: m.offset, to: m.offset + best.cursor.offset });
+      pos = m.offset + best.cursor.offset;
+    }
+  }
+  if (pos < limit) segs.push({ type: 'gap', from: pos, to: limit });
+  return segs;
+}
+
+// State key is normally the Codex session UUID. A second file whose content starts with an
+// already-tracked session (a merged or copied file) gets its own key and derived=true.
 async function summarize(c, job, model = callModel) {
   if (!UUID.test(job.sessionId || '')) throw Error('Invalid session UUID');
   return withLock(path.join(c.stateDir, 'locks', job.sessionId + '.lock'), async () => {
-    let transcript = job.transcript;
-    if (!transcript || !fs.existsSync(transcript)) {
-      try { transcript = locateSession(c, job.sessionId); }
-      catch (err) { if (job.automatic) { log(c, 'skip_missing ' + job.sessionId); return { status: 'missing' }; } throw err; }
-    }
-    const meta = readMeta(transcript);
-    if (meta.id !== job.sessionId) throw Error('Transcript/session ID mismatch');
     const stateFile = path.join(c.stateDir, 'sessions', job.sessionId + '.json');
     const old = readJson(stateFile, null);
     if (old && old.file && !isWithin(old.file, c.summaryDir)) throw Error('Configured output directory changed; migrate state before continuing.');
-    const sidebarTitle = readThreadTitle(c, job.sessionId);
-    const cursor = old ? (old.parserVersion === PARSER_VERSION ? old.cursor : { seenIds: old.cursor.seenIds }) : {};
-    const parsed = await parseTranscript(transcript, cursor, job.limitBytes);
-    if (parsed.malformed) throw Error('Malformed complete JSONL records (' + parsed.malformed + '); cursor not advanced.');
-    if (parsed.reset) log(c, 'transcript_rewritten ' + job.sessionId + ' (deduplicating prior message IDs)');
-    const chars = parsed.messages.reduce((n, m) => n + m.text.length, 0);
-    const priorFiles = old && old.parserVersion === PARSER_VERSION ? old.files : [];
-    const files = [...new Set([...priorFiles, ...parsed.files])]
+    const derivedKey = old ? old.derived === true : !!job.derivedFrom;
+    // A startup scan never re-points a record that still has its own existing source file.
+    if (job.scan && old && fileExists(old.transcript) && job.transcript && normPath(old.transcript) !== normPath(job.transcript)) {
+      log(c, 'scan_conflict session=' + job.sessionId + ' kept=' + path.basename(old.transcript));
+      return { status: 'unchanged', file: old.file, title: old.title, chars: 0 };
+    }
+    let transcript = job.transcript;
+    if (!transcript || !fs.existsSync(transcript)) {
+      if (old && fileExists(old.transcript)) transcript = old.transcript;
+      else if (derivedKey) { log(c, 'skip_missing ' + job.sessionId); return { status: 'missing' }; }
+      else {
+        try { transcript = locateSession(c, job.sessionId); }
+        catch (err) { if (job.automatic) { log(c, 'skip_missing ' + job.sessionId); return { status: 'missing' }; } throw err; }
+      }
+    }
+    const meta = readMeta(transcript);
+    const derived = meta.id !== job.sessionId;
+    if (derived && !(derivedKey && (old ? old.meta.id === meta.id : job.derivedFrom === meta.id))) throw Error('Transcript/session ID mismatch');
+    const size = fs.statSync(transcript).size;
+    const limit = Math.min(job.limitBytes === undefined ? size : job.limitBytes, size);
+    // Title priority: user-chosen file name > sidebar name (original sessions only) > model.
+    const fixedTitle = customName(transcript);
+    const namedNow = () => fixedTitle || (derived ? null : readThreadTitle(c, meta.id));
+    const named = namedNow();
+    const namedSource = fixedTitle ? 'filename' : 'session_index';
+
+    const current = !!old && old.parserVersion === PARSER_VERSION;
+    let known = new Set(old && old.cursor && old.cursor.seenIds || []);
+    let start = current ? (old.cursor.offset || 0) : 0;
+    // Detect replacement/truncation even when the new file has grown beyond the old cursor.
+    if (start && (start > limit || (old.cursor.anchor && digestBefore(transcript, start) !== old.cursor.anchor))) {
+      start = 0; log(c, 'transcript_rewritten ' + job.sessionId + ' (deduplicating prior message IDs)');
+    }
+
+    const segs = await planSegments(c, transcript, start, limit, job.sessionId);
+    const touched = new Set(current ? old.files : []);
+    let end = start, chars = 0;
+    for (const seg of segs) {
+      if (seg.type === 'reuse') {
+        for (const id of seg.state.cursor.seenIds || []) known.add(id);
+        for (const f of seg.state.files || []) touched.add(f);
+        end = seg.to;
+        continue;
+      }
+      const parsed = await parseTranscript(transcript, { offset: seg.from, seenIds: [...known] }, seg.to);
+      if (parsed.malformed) throw Error('Malformed complete JSONL records (' + parsed.malformed + '); cursor not advanced.');
+      known = new Set(parsed.cursor.seenIds);
+      for (const f of parsed.files) touched.add(f);
+      seg.messages = parsed.messages;
+      seg.chars = parsed.messages.reduce((n, m) => n + m.text.length, 0);
+      chars += seg.chars;
+      end = parsed.cursor.offset;
+    }
+    const hasReuse = segs.some(seg => seg.type === 'reuse');
+    const files = [...touched]
       .filter(f => !isWithin(f, c.summaryDir) && !isWithin(f, c.stateDir) && !isWithin(f, __dirname) &&
         !isWithin(f, path.join(c.codexHome, 'skills', 'dialogue-summary'))).slice(0, 60);
-    if (chars < c.minChars) {
+    if (!hasReuse && chars < c.minChars) {
       // Do not advance: small additions accumulate until a meaningful summary can be made.
       let titleChanged = false;
       if (old) {
-        const title = sidebarTitle || old.title;
-        const targetFile = sidebarTitle ? chooseSummaryFile(c, meta, title) : old.file;
+        const title = named || old.title;
+        const targetFile = named ? chooseSummaryFile(c, meta, title, job.sessionId) : old.file;
         titleChanged = old.title !== title || old.file !== targetFile;
         if (titleChanged || old.transcript !== transcript || old.parserVersion !== PARSER_VERSION ||
-            JSON.stringify(old.files) !== JSON.stringify(files) || (sidebarTitle && old.titleSource !== 'session_index')) {
+            JSON.stringify(old.files) !== JSON.stringify(files) || (named && old.titleSource !== namedSource)) {
           const previous = old.file;
           old.title = title; old.file = targetFile;
-          if (sidebarTitle) old.titleSource = 'session_index';
+          if (named) old.titleSource = namedSource;
           old.transcript = transcript; old.files = files; old.parserVersion = PARSER_VERSION;
           commitState(c, old, previous);
         }
       }
+      markScanned(c, transcript, limit);
       if (old) await rebuildIndex(c);
       return { status: titleChanged ? 'title-synced' : 'unchanged', file: old && old.file, title: old && old.title, chars };
     }
-    const chunks = chunkMessages(parsed.messages, c.chunkChars);
-    const runKey = digest(JSON.stringify({ id: job.sessionId, cursor: old && old.cursor, chunks, model: c.model, effort: c.reasoningEffort }));
-    const stagingFile = path.join(c.stateDir, 'staging', runKey + '.json');
-    const staged = readJson(stagingFile, { sessionId: job.sessionId, parts: [] });
-    staged.sessionId = job.sessionId;
-    writeJson(stagingFile, staged);
-    let title = sidebarTitle || old && old.title || '', overview = old && old.overview || '';
-    const parts = [];
-    for (let i = 0; i < chunks.length; i++) {
-      let out = staged.parts[i];
-      if (!out) {
-        log(c, 'model_start session=' + job.sessionId + ' chunk=' + (i + 1) + '/' + chunks.length + ' model=' + c.model);
-        out = validateSummary(await model(c, chunks[i], overview, title, runKey + '-' + i));
-        staged.parts[i] = out; writeJson(stagingFile, staged);
-      } else validateSummary(out);
-      if (!title) title = safeName(out.title, 30);
-      overview = out.overview;
-      parts.push(out);
+
+    let title = named || old && old.title || '', overview = old && old.overview || '';
+    const sections = [...(old && old.sections || [])];
+    const reusedOverviews = [], stagingFiles = [];
+    const now = new Date().toISOString();
+    let chunkCount = 0;
+    for (const seg of segs) {
+      if (seg.type === 'reuse') {
+        const src = seg.state, label = '·来自「' + src.title + '」';
+        for (const s of src.sections) sections.push({ ...s, trigger: String(s.trigger).includes('·来自「') ? s.trigger : s.trigger + label });
+        if (src.overview) reusedOverviews.push('（' + src.title + '）' + src.overview);
+        if (!title) title = src.title;
+        log(c, 'reused summary=' + src.sessionId + ' into=' + job.sessionId);
+        continue;
+      }
+      if (seg.chars < c.minChars) continue;
+      const chunks = chunkMessages(seg.messages, c.chunkChars);
+      const runKey = digest(JSON.stringify({ id: job.sessionId, from: seg.from, cursor: old && old.cursor, chunks, model: c.model, effort: c.reasoningEffort }));
+      const stagingFile = path.join(c.stateDir, 'staging', runKey + '.json');
+      const staged = readJson(stagingFile, { sessionId: job.sessionId, parts: [] });
+      staged.sessionId = job.sessionId;
+      writeJson(stagingFile, staged); stagingFiles.push(stagingFile);
+      // Summaries reused earlier in this file are folded into the overview the model rewrites.
+      if (reusedOverviews.length) overview = [overview, ...reusedOverviews.splice(0)].filter(Boolean).join('\n');
+      const parts = [];
+      for (let i = 0; i < chunks.length; i++) {
+        let out = staged.parts[i];
+        if (!out) {
+          log(c, 'model_start session=' + job.sessionId + ' chunk=' + (i + 1) + '/' + chunks.length + ' model=' + c.model);
+          out = validateSummary(await model(c, chunks[i], overview, title, runKey + '-' + i));
+          staged.parts[i] = out; writeJson(stagingFile, staged);
+        } else validateSummary(out);
+        if (!title) title = safeName(out.title, 30);
+        overview = out.overview;
+        parts.push(out);
+      }
+      chunkCount += chunks.length;
+      sections.push({ at: now, trigger: job.trigger || '手动总结', parts });
     }
+    if (reusedOverviews.length) overview = [overview, ...reusedOverviews].filter(Boolean).join('\n\n');
     // The user may delete or archive the source while the model is running.
     if (!fs.existsSync(transcript)) {
-      try { transcript = locateSession(c, job.sessionId); }
+      try { if (derived) throw Error('Session record not found: ' + job.sessionId); transcript = locateSession(c, job.sessionId); }
       catch (err) {
         if (!String(err.message).startsWith('Session record not found:')) throw err;
-        try { fs.unlinkSync(stagingFile); } catch {}
+        for (const f of stagingFiles) try { fs.unlinkSync(f); } catch {}
         log(c, 'skip_deleted_during_summary ' + job.sessionId);
         return { status: 'missing' };
       }
     }
-    const latestSidebarTitle = readThreadTitle(c, job.sessionId);
-    title = latestSidebarTitle || title;
-    const file = (latestSidebarTitle || sidebarTitle || !old) ? chooseSummaryFile(c, meta, title) : old.file;
-    const now = new Date().toISOString();
-    const state = { version: 1, parserVersion: PARSER_VERSION, sessionId: job.sessionId, title,
-      titleSource: (latestSidebarTitle || sidebarTitle) ? 'session_index' : (old && old.titleSource || 'model'), meta, transcript, file, overview, files,
-      cursor: parsed.cursor, updatedAt: now, model: c.model,
-      sections: [...(old && old.sections || []), { at: now, trigger: job.trigger || '手动总结', parts }] };
+    const latestNamed = namedNow();
+    title = latestNamed || title;
+    const file = (latestNamed || named || !old) ? chooseSummaryFile(c, meta, title, job.sessionId) : old.file;
+    const state = { version: 1, parserVersion: PARSER_VERSION, sessionId: job.sessionId, ...(derived ? { derived: true } : {}), title,
+      titleSource: (latestNamed || named) ? namedSource : (old && old.titleSource || 'model'), meta, transcript, file, overview, files,
+      cursor: { offset: end, anchor: digestBefore(transcript, end), seenIds: [...known] }, updatedAt: now, model: c.model, sections };
     // State is canonical; summary is replaced rather than appended, making crash retries idempotent.
     commitState(c, state, old && old.file);
     await rebuildIndex(c);
-    try { fs.unlinkSync(stagingFile); } catch {}
+    for (const f of stagingFiles) try { fs.unlinkSync(f); } catch {}
     log(c, 'written session=' + job.sessionId + ' file=' + path.basename(file) + ' offset=' + state.cursor.offset);
-    return { status: 'written', file, title, chunks: chunks.length, chars, model: c.model };
+    return { status: 'written', file, title, chunks: chunkCount, chars, model: c.model };
   });
 }
 
@@ -928,11 +1111,27 @@ async function main(argv = process.argv.slice(2)) {
       }
       return;
     }
+    if (argv[0] === '--scan' || argv[0] === '--scan-all') {
+      // --scan only previews; --scan-all queues every pending file and summarizes now.
+      const { scanUnsummarized } = require('./cleanup.cjs');
+      const r = await scanUnsummarized(c, argv[0] === '--scan' ? { preview: true } : { limit: Infinity });
+      if (r.queued) await drain(c);
+      console.log(JSON.stringify(r, null, 2)); return;
+    }
     if (argv[0] === '--cleanup-run') {
-      const { cleanupMissing } = require('./cleanup.cjs');
-      const r = await cleanupMissing(c);
-      const gone = r.results.filter(x => x.status === 'deleted').length;
-      log(c, 'cleanup_check status=' + r.status + ' deleted=' + gone + ' scanned=' + r.results.length);
+      // Startup: clean orphans, queue renamed/merged/missed files, summarize them, then clean
+      // again so summaries absorbed into a merged file are removed in the same run.
+      const { cleanupMissing, scanUnsummarized } = require('./cleanup.cjs');
+      const sweep = async () => {
+        const r = await cleanupMissing(c);
+        const gone = r.results.filter(x => x.status === 'deleted').length;
+        const waiting = r.results.filter(x => x.status === 'waiting').length;
+        log(c, 'cleanup_check status=' + r.status + ' deleted=' + gone + ' waiting=' + waiting + ' scanned=' + r.results.length);
+      };
+      await sweep();
+      const q = await scanUnsummarized(c);
+      log(c, 'scan_check queued=' + q.queued + ' pending=' + q.pending);
+      if (q.queued) { await drain(c); await sweep(); }
       return;
     }
     if (argv[0] === '--drain') { await drain(c); return; }
@@ -954,12 +1153,12 @@ async function main(argv = process.argv.slice(2)) {
       else console.log('没有新内容需要总结（距上次总结后新增内容太少）。' + (out.file ? '\n现有摘要：' + out.file : ''));
       return;
     }
-    if (argv[0] !== '--hook') throw Error('Usage: summary.cjs --manual [sessionUUID] | --sync-titles [sessionUUID] | --cleanup-missing | --preview-cleanup | --list | --status | --drain | --retry-failed | --hook (SessionStart runs cleanup automatically)');
+    if (argv[0] !== '--hook') throw Error('Usage: summary.cjs --manual [sessionUUID] | --sync-titles [sessionUUID] | --scan | --scan-all | --cleanup-missing | --preview-cleanup | --list | --status | --drain | --retry-failed | --hook (SessionStart runs scan and cleanup automatically)');
     const raw = fs.readFileSync(0, 'utf8').replace(/^\uFEFF/, '');
     const input = JSON.parse(raw || '{}');
     // SessionStart may arrive without transcript_path, so it is handled before makeJob.
     if (input.hook_event_name === 'SessionStart') {
-      if (c.autoDeleteMissingTranscripts === true) spawnCleanup(c);
+      spawnCleanup(c);   // scan always runs; deletion inside is gated by autoDeleteMissingTranscripts
       return;
     }
     const job = makeJob(c, input); if (!job) return;
@@ -975,7 +1174,8 @@ async function main(argv = process.argv.slice(2)) {
 
 module.exports = { config, atomicWrite, readJson, writeJson, cleanText, contentText, locateSession, parseTranscript,
   chunkMessages, summarize, makeJob, enqueue, drain, status, renderMarkdown, rebuildIndex, isWithin, modelArgs,
-  readThreadTitle, syncTitles, outputName, readMeta, withLock, GUARD, main };
+  readThreadTitle, syncTitles, outputName, readMeta, withLock, GUARD, main,
+  customName, digestBefore, sessionMetaOffsets, loadStates, fileExists, markScanned, normPath };
 if (require.main === module) main().catch(err => { console.error(safeError(err)); process.exitCode = 1; });
 ```
 
@@ -1297,15 +1497,21 @@ test('a rename arriving during model generation wins over its earlier title', as
 
 ```javascript
 'use strict';
-// Cleanup only records owned by this installation. Never remove source transcripts.
-// Triggered by the SessionStart hook (once per Codex launch), not by a scheduler.
+// Startup housekeeping, triggered by the SessionStart hook (once per Codex launch), not by a scheduler.
+// 1. scanUnsummarized: renamed, moved, merged or missed transcripts get queued for summary.
+// 2. cleanupMissing: a summary is deleted only when its source is gone AND its content is not
+//    waiting inside another file that will reuse it. Never removes source transcripts.
 const fs = require('node:fs');
 const path = require('node:path');
+const crypto = require('node:crypto');
 const s = require('./summary.cjs');
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const QUIET_MS = 10 * 60 * 1000;   // files written in the last 10 minutes may be a live session
+const norm = f => s.normPath(f);
 
-function inventory(c) {
-  const ids = new Set();
+// Every transcript under sessions/ and archived_sessions/, identified by its first session_meta.
+function inventoryFiles(c) {
+  const files = [];
   function walk(dir) {
     const stat = fs.lstatSync(dir);
     if (!stat.isDirectory() || stat.isSymbolicLink()) throw Error('Cleanup source directory unavailable or linked: ' + dir);
@@ -1316,16 +1522,55 @@ function inventory(c) {
       else if (entry.isFile() && entry.name.endsWith('.jsonl')) {
         const meta = s.readMeta(file);
         if (!UUID.test(meta.id || '')) throw Error('Cleanup source has invalid session metadata; scan aborted.');
-        ids.add(meta.id.toLowerCase());
+        const st = fs.statSync(file);
+        files.push({ file, id: meta.id.toLowerCase(), size: st.size, mtimeMs: st.mtimeMs });
       }
     }
   }
   // If the source volume/home is unavailable, fail closed instead of deleting every summary.
   walk(path.join(c.codexHome, 'sessions'));
   const archive = path.join(c.codexHome, 'archived_sessions');
-  try { fs.lstatSync(archive); } catch (err) { if (err.code === 'ENOENT') return ids; throw err; }
+  try { fs.lstatSync(archive); } catch (err) { if (err.code === 'ENOENT') return files; throw err; }
   walk(archive);
-  return ids;
+  return files;
+}
+function inventory(c) { return new Set(inventoryFiles(c).map(f => f.id)); }
+
+function claimedMap(states) {
+  const claimed = new Map();
+  for (const st of states) if (s.fileExists(st.transcript)) claimed.set(norm(st.transcript), st);
+  return claimed;
+}
+// Files that a startup scan would (re)summarize, plus anything still being written.
+function pendingFiles(c, files, claimed) {
+  const scanned = s.readJson(path.join(c.stateDir, 'scanned.json'), {});
+  const now = Date.now();
+  return files.filter(f => {
+    if (now - f.mtimeMs < QUIET_MS) return true;
+    if (f.size <= (scanned[norm(f.file)] || 0)) return false;
+    const st = claimed.get(norm(f.file));
+    return !st || f.size > (st.cursor && st.cursor.offset || 0);
+  });
+}
+
+// present: source (or a renamed copy nobody else tracks) exists.
+// waiting: the summarized bytes sit inside a file that has not been summarized yet; keep the
+//          summary until that file reuses it, then the next startup deletes it.
+async function presence(c, state, files, claimed, pending) {
+  if (s.fileExists(state.transcript)) return 'present';
+  const id = String(state.meta && state.meta.id || '').toLowerCase();
+  if (files.some(f => f.id === id && !claimed.has(norm(f.file)))) return 'present';
+  const cur = state.cursor || {};
+  if (cur.offset && cur.anchor) {
+    for (const f of pending) {
+      if (claimed.get(norm(f.file)) === state) continue;
+      for (const m of await s.sessionMetaOffsets(f.file)) {
+        if (m.id.toLowerCase() === id && m.offset + cur.offset <= f.size &&
+            s.digestBefore(f.file, m.offset + cur.offset, cur.offset) === cur.anchor) return 'waiting';
+      }
+    }
+  }
+  return 'missing';
 }
 
 function managedFile(file, root) {
@@ -1342,7 +1587,8 @@ function managedFile(file, root) {
 
 function deletionTargets(c, state, stateFile) {
   const id = state.sessionId;
-  if (!UUID.test(id || '') || state.meta?.id !== id || path.basename(stateFile) !== id + '.json') throw Error('Cleanup state/session ID mismatch');
+  const idOk = state.derived === true ? UUID.test(state.meta?.id || '') : state.meta?.id === id;
+  if (!UUID.test(id || '') || !idOk || path.basename(stateFile) !== id + '.json') throw Error('Cleanup state/session ID mismatch');
   if (!state.transcript || !['sessions', 'archived_sessions'].some(d => s.isWithin(state.transcript, path.join(c.codexHome, d)))) {
     throw Error('Cleanup state has an unrecognized source location');
   }
@@ -1382,7 +1628,11 @@ function deletionTargets(c, state, stateFile) {
 async function cleanupMissing(c, { preview = false } = {}) {
   if (!preview && c.autoDeleteMissingTranscripts !== true) return { status: 'disabled', results: [] };
   return s.withLock(path.join(c.stateDir, 'locks', 'cleanup.lock'), async () => {
-    const present = inventory(c);
+    const snapshot = () => {
+      const files = inventoryFiles(c), states = s.loadStates(c), claimed = claimedMap(states);
+      return { files, claimed, pending: pendingFiles(c, files, claimed) };
+    };
+    const first = snapshot();
     const results = [];
     let changed = false;
     for (const name of fs.readdirSync(path.join(c.stateDir, 'sessions')).filter(n => UUID.test(n.slice(0, -5)) && n.endsWith('.json'))) {
@@ -1390,18 +1640,12 @@ async function cleanupMissing(c, { preview = false } = {}) {
       await s.withLock(path.join(c.stateDir, 'locks', id + '.lock'), async () => {
         if (!managedFile(stateFile, path.join(c.stateDir, 'sessions'))) return;
         const state = s.readJson(stateFile);
-        if (present.has(id.toLowerCase())) {
-          results.push({ sessionId: id, title: state.title, status: 'retained' });
-          return;
-        }
-        // Also preserve files moved outside the standard trees if their old path still exists.
-        if (state.transcript && fs.existsSync(state.transcript)) {
-          results.push({ sessionId: id, title: state.title, status: 'retained' });
-          return;
-        }
+        const p = await presence(c, state, first.files, first.claimed, first.pending);
+        if (p !== 'missing') { results.push({ sessionId: id, title: state.title, status: p === 'waiting' ? 'waiting' : 'retained' }); return; }
         const targets = deletionTargets(c, state, stateFile);
         // Rescan under the session lock; an archive or restore since the first scan wins.
-        if (inventory(c).has(id.toLowerCase()) || fs.existsSync(state.transcript)) {
+        const again = snapshot();
+        if (await presence(c, state, again.files, again.claimed, again.pending) !== 'missing') {
           results.push({ sessionId: id, title: state.title, status: 'retained' });
           return;
         }
@@ -1422,7 +1666,63 @@ async function cleanupMissing(c, { preview = false } = {}) {
   });
 }
 
-module.exports = { cleanupMissing, inventory };
+// Stable per-file key for a merged/copied file, shaped like a UUID so state names stay uniform.
+function derivedKey(id, file) {
+  const h = crypto.createHash('sha256').update(id + '\n' + norm(file)).digest('hex');
+  return h.slice(0, 8) + '-' + h.slice(8, 12) + '-4' + h.slice(13, 16) + '-' + '89ab'[parseInt(h[16], 16) & 3] + h.slice(17, 20) + '-' + h.slice(20, 32);
+}
+
+// Queue transcripts that no hook will summarize: renamed/moved files, merged files, sessions
+// that never fired a hook, and tracked files that grew. At most `limit` per run.
+async function scanUnsummarized(c, { preview = false, limit } = {}) {
+  const max = limit === undefined ? (Number.isInteger(c.scanLimit) ? c.scanLimit : 3) : limit;
+  return s.withLock(path.join(c.stateDir, 'locks', 'scan.lock'), async () => {
+    const files = inventoryFiles(c), states = s.loadStates(c), claimed = claimedMap(states);
+    const scanned = s.readJson(path.join(c.stateDir, 'scanned.json'), {});
+    const queued = new Set();
+    for (const name of fs.readdirSync(path.join(c.stateDir, 'jobs')).filter(n => n.endsWith('.json'))) {
+      const job = s.readJson(path.join(c.stateDir, 'jobs', name), null);
+      if (job && job.transcript) queued.add(norm(job.transcript));
+    }
+    const now = Date.now(), plan = [], plannedIds = new Set();
+    for (const f of files) {
+      const key = norm(f.file);
+      if (now - f.mtimeMs < QUIET_MS || f.size <= (scanned[key] || 0) || queued.has(key)) continue;
+      const st = claimed.get(key);
+      if (st) {
+        if (f.size > (st.cursor && st.cursor.offset || 0)) plan.push({ f, sessionId: st.sessionId, derivedFrom: st.derived ? st.meta.id : undefined, why: '有新增内容' });
+        continue;
+      }
+      if (plannedIds.has(f.id)) continue;            // two untracked files of one session: next run splits them
+      const same = states.filter(x => x.meta && String(x.meta.id).toLowerCase() === f.id);
+      const lost = same.filter(x => !s.fileExists(x.transcript));
+      if (lost.length) {
+        // Renamed or moved: follow the record whose summarized prefix this file still contains.
+        const pick = lost.find(x => x.cursor && x.cursor.anchor && x.cursor.offset <= f.size && s.digestBefore(f.file, x.cursor.offset) === x.cursor.anchor)
+          || lost.find(x => !x.derived) || lost[0];
+        plan.push({ f, sessionId: pick.sessionId, derivedFrom: pick.derived ? pick.meta.id : undefined, why: '改名或移动后的原记录', first: true });
+      } else if (same.length) {
+        plan.push({ f, sessionId: derivedKey(f.id, f.file), derivedFrom: same[0].meta.id, why: '合并或复制出的新文件' });
+      } else {
+        plan.push({ f, sessionId: s.readMeta(f.file).id, why: '还没有总结' });
+      }
+      plannedIds.add(f.id);
+    }
+    plan.sort((a, b) => (b.first === true) - (a.first === true) || b.f.mtimeMs - a.f.mtimeMs);
+    const take = plan.slice(0, max);
+    if (!preview) {
+      for (const p of take) {
+        s.enqueue(c, { sessionId: p.sessionId, transcript: p.f.file, trigger: '补充总结', limitBytes: p.f.size,
+          automatic: true, scan: true, ...(p.derivedFrom ? { derivedFrom: p.derivedFrom } : {}),
+          createdAt: new Date().toISOString(), attempts: 0 });
+      }
+    }
+    return { status: preview ? 'preview' : 'queued', queued: preview ? 0 : take.length, pending: plan.length,
+      files: plan.map(p => ({ file: p.f.file, sessionId: p.sessionId, reason: p.why, thisRun: take.includes(p) })) };
+  });
+}
+
+module.exports = { cleanupMissing, scanUnsummarized, inventory, inventoryFiles, derivedKey };
 ```
 
 ### cleanup.test.cjs
@@ -1572,6 +1872,115 @@ test('deletion during model execution does not resurrect a summary or keep new s
 });
 // cleanup.config() recreates the state directories the previous scan removed.
 function c2(f) { return s.config(f.c.configFile); }
+
+// ---- renamed, merged and missed transcripts (startup scan) ----
+const { scanUnsummarized } = require('./cleanup.cjs');
+const THIRD = '33333333-3333-4333-8333-333333333333';
+const past = new Date(Date.now() - 3600 * 1000);
+function session(c, id, name, texts) {
+  const file = path.join(c.codexHome, 'sessions', name);
+  const raw = JSON.stringify({ type: 'session_meta', payload: { id, cwd: path.dirname(c.codexHome), timestamp: '2025-01-01T00:00:00Z' } }) + '\n' +
+    texts.map((t, i) => JSON.stringify({ type: 'response_item', payload: { type: 'message', id: id.slice(0, 4) + '-' + i, role: 'user', content: t } }) + '\n').join('');
+  fs.writeFileSync(file, raw); fs.utimesSync(file, past, past);
+  return { file, raw };
+}
+function counting(f) {
+  const calls = [];
+  return { calls, model: (c, body) => { calls.push(body); return f.model(); } };
+}
+async function runScan(c, model) { const r = await scanUnsummarized(c); await s.drain(c, model); return r; }
+function stateOf(c, id) { return s.readJson(path.join(c.stateDir, 'sessions', id + '.json'), null); }
+
+test('a renamed transcript keeps its summary, which follows the file and takes the file name as title', async t => {
+  const f = await fixture(t); const m = counting(f);
+  const renamed = path.join(f.c.codexHome, 'sessions', '我的重要对话.jsonl');
+  fs.renameSync(f.file, renamed); fs.utimesSync(renamed, past, past);
+  assert.equal(missingResult(await cleanupMissing(f.c)).status, 'retained');
+  const r = await runScan(f.c, m.model);
+  assert.equal(r.files[0].reason, '改名或移动后的原记录');
+  const st = stateOf(f.c, ID);
+  assert.equal(path.resolve(st.transcript), path.resolve(renamed));
+  assert.equal(st.title, '我的重要对话'); assert.equal(m.calls.length, 0);
+  assert.ok(fs.existsSync(st.file) && path.basename(st.file).includes('我的重要对话'));
+  assert.ok(!fs.existsSync(f.output.file));
+});
+
+test('a merged file reuses every summarized part and only summarizes new content', async t => {
+  const f = await fixture(t); const m = counting(f);
+  const y = session(f.c, OTHER, 'rollout-y-' + OTHER + '.jsonl', ['Second conversation about another topic.']);
+  await s.summarize(f.c, { sessionId: OTHER, transcript: y.file, trigger: 'test' }, f.model);
+  const extra = JSON.stringify({ type: 'response_item', payload: { type: 'message', id: 'new-1', role: 'user', content: 'Brand new work after merging the two.' } }) + '\n';
+  const merged = path.join(f.c.codexHome, 'sessions', 'fork1+2.jsonl');
+  fs.writeFileSync(merged, f.raw + y.raw + extra); fs.utimesSync(merged, past, past);
+  fs.utimesSync(f.file, past, past);
+  const r = await runScan(f.c, m.model);
+  const entry = r.files.find(x => x.file === merged);
+  assert.equal(entry.reason, '合并或复制出的新文件');
+  const st = stateOf(f.c, entry.sessionId);
+  assert.equal(st.derived, true); assert.equal(st.title, 'fork1+2');
+  assert.equal(m.calls.length, 1); assert.ok(m.calls[0].includes('Brand new work'));
+  assert.ok(!m.calls[0].includes('A useful conversation') && !m.calls[0].includes('Second conversation'));
+  const md = fs.readFileSync(st.file, 'utf8');
+  assert.equal((md.match(/·来自「Example」/g) || []).length, 2);
+  assert.ok(md.includes('- 对话 ID：' + entry.sessionId));
+  // The originals still exist, so their own summaries are untouched.
+  assert.ok(fs.existsSync(f.output.file)); assert.equal(stateOf(f.c, ID).transcript, f.file);
+  // Delete both originals: their content lives on in the merged summary, so theirs go.
+  fs.unlinkSync(f.file); fs.unlinkSync(y.file);
+  const out = await cleanupMissing(f.c);
+  assert.equal(out.results.find(x => x.sessionId === ID).status, 'deleted');
+  assert.equal(out.results.find(x => x.sessionId === OTHER).status, 'deleted');
+  assert.equal(out.results.find(x => x.sessionId === entry.sessionId).status, 'retained');
+  assert.ok(fs.existsSync(st.file));
+});
+
+test('a deleted original waits until the merged file containing it has reused its summary', async t => {
+  const f = await fixture(t); const m = counting(f);
+  const y = session(f.c, OTHER, 'rollout-y-' + OTHER + '.jsonl', ['Second conversation about another topic.']);
+  await s.summarize(f.c, { sessionId: OTHER, transcript: y.file, trigger: 'test' }, f.model);
+  const merged = path.join(f.c.codexHome, 'sessions', 'appended.jsonl');
+  const z = JSON.stringify({ type: 'session_meta', payload: { id: THIRD, cwd: f.root, timestamp: '2025-01-03T00:00:00Z' } }) + '\n' +
+    JSON.stringify({ type: 'response_item', payload: { type: 'message', id: 'z-0', role: 'user', content: 'Third conversation opening.' } }) + '\n';
+  fs.writeFileSync(merged, z + y.raw); fs.utimesSync(merged, past, past);
+  fs.unlinkSync(y.file); fs.utimesSync(f.file, past, past);
+  assert.equal((await cleanupMissing(f.c)).results.find(x => x.sessionId === OTHER).status, 'waiting');
+  const sumY = stateOf(f.c, OTHER).file; assert.ok(fs.existsSync(sumY));
+  await runScan(f.c, m.model);
+  assert.equal(m.calls.length, 1); assert.ok(m.calls[0].includes('Third conversation'));
+  assert.ok(fs.readFileSync(stateOf(f.c, THIRD).file, 'utf8').includes('·来自「Example」'));
+  assert.equal((await cleanupMissing(f.c)).results.find(x => x.sessionId === OTHER).status, 'deleted');
+  assert.ok(!fs.existsSync(sumY));
+});
+
+test('startup scan summarizes missed files once and does not re-read tiny ones', async t => {
+  const f = await fixture(t); const m = counting(f);
+  f.c.minChars = 30;
+  fs.utimesSync(f.file, past, past);
+  session(f.c, OTHER, 'rollout-missed-' + OTHER + '.jsonl', ['A missed conversation that never fired a hook.']);
+  session(f.c, THIRD, 'rollout-tiny-' + THIRD + '.jsonl', ['hi']);
+  const first = await runScan(f.c, m.model);
+  assert.equal(first.queued, 2); assert.equal(m.calls.length, 1);
+  assert.ok(stateOf(f.c, OTHER)); assert.equal(stateOf(f.c, THIRD), null);
+  const second = await scanUnsummarized(f.c, { preview: true });
+  assert.equal(second.pending, 0);
+});
+
+test('files still being written are left to their own hooks', async t => {
+  const f = await fixture(t);
+  const live = session(f.c, OTHER, 'rollout-live-' + OTHER + '.jsonl', ['A conversation that is happening right now.']);
+  fs.utimesSync(live.file, new Date(), new Date());
+  const r = await scanUnsummarized(f.c, { preview: true });
+  assert.ok(!r.files.some(x => x.file === live.file));
+});
+
+test('a source recorded with an extended-length path is still recognized as tracked', async t => {
+  const f = await fixture(t);
+  const state = s.readJson(f.stateFile); state.transcript = path.toNamespacedPath(f.file); s.writeJson(f.stateFile, state);
+  fs.appendFileSync(f.file, JSON.stringify({ type: 'response_item', payload: { type: 'message', id: 'u3', role: 'user', content: 'Grown.' } }) + '\n');
+  fs.utimesSync(f.file, past, past);
+  const r = await scanUnsummarized(f.c, { preview: true });
+  assert.deepEqual(r.files.map(x => [x.sessionId, x.reason]), [[ID, '有新增内容']]);
+});
 ```
 
 ### install.cjs
@@ -1590,7 +1999,7 @@ const script = path.join(__dirname, 'summary.cjs').replace(/\\/g, '/');
 const exe = /\s/.test(process.execPath) ? 'node' : process.execPath.replace(/\\/g, '/');
 const command = exe + ' "' + script + '" --hook';
 let changed = false;
-// SessionStart only dispatches the detached orphan sweep; it exits immediately.
+// SessionStart only dispatches the detached startup scan/sweep; it exits immediately.
 const timeouts = { PreCompact: 5, SessionEnd: 3, SessionStart: 3 };
 for (const event of ['PreCompact', 'SessionEnd', 'SessionStart']) {
   const groups = hooks.hooks[event] || [];
@@ -1606,7 +2015,7 @@ if (changed) {
 }
 console.log(changed ? '已注册：' + hookFile : '钩子已注册，无需重复安装。');
 console.log('事件：PreCompact、SessionEnd、SessionStart；无 Stop 钩子。');
-console.log('SessionStart 用于开启时清理孤儿摘要，不产生总结。');
+console.log('SessionStart 用于开启时补总结改名/合并/漏掉的记录，并按开关清理孤儿摘要。');
 console.log('首次使用需在 Codex /hooks 中查看并信任这三个钩子。');
 ```
 
@@ -1644,6 +2053,7 @@ else process.exitCode = child.status || 0;
   "chunkChars": 35000,
   "timeoutMs": 180000,
   "maxAttempts": 3,
+  "scanLimit": 3,
   "autoDeleteMissingTranscripts": false
 }
 ```
@@ -1678,5 +2088,7 @@ node "{{PROGRAM_DIR}}/summary.cjs" --sync-titles
 
 可在 --sync-titles 后追加会话 UUID。同步标题不调用模型。程序负责去重、增量、索引和改名；不要再生成另一份重复摘要。查找历史摘要时优先阅读摘要目录的 INDEX.md。
 
-若本机已明确启用 autoDeleteMissingTranscripts，源记录在普通目录与归档目录均缺失时，下次打开 Codex 会自动删除对应 Markdown、索引条目、状态与可关联的摘要缓存。--preview-cleanup 只预览；--cleanup-missing 按配置执行，不调用模型。自动清理只针对已登记的摘要，不删除原始记录或部署文档。
+每次打开 Codex 时，程序会在后台补总结没有被钩子覆盖的记录：改过名或移动过的、用工具合并或复制出的、从未触发钩子的，以及内容增长了的（每次最多 scanLimit 个，默认 3）。合并文件里已经总结过的部分直接复用原摘要，只对新内容调用模型。--scan 只预览；--scan-all 一次补完全部。
+
+若本机已明确启用 autoDeleteMissingTranscripts，源记录在普通目录与归档目录均缺失、且其内容没有并入其他待总结文件时，下次打开 Codex 会自动删除对应 Markdown、索引条目、状态与可关联的摘要缓存；内容已并入合并文件的，等合并文件复用后再删。--preview-cleanup 只预览；--cleanup-missing 按配置执行，不调用模型。自动清理只针对已登记的摘要，不删除原始记录或部署文档。
 ````

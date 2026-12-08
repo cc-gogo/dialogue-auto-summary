@@ -118,6 +118,7 @@ macOS/Linux 示例：
 | `model` | 否 | 默认 `haiku`。用小模型即可，单次成本可忽略 |
 | `claudePath` | 否 | 默认自动探测。探测失败时手动指定 |
 | `deleteWithTranscript` | 否 | 默认 `false`。开启后，删掉原始对话记录时对应的 `.md` 也一起清理，见第 5 节 |
+| `scanLimit` | 否 | 默认 `3`。每次打开 Claude Code 时，后台最多补总结几个改名、合并或漏掉的记录，见第 6 节；设成 `0` 关闭补总结 |
 
 > **为什么单独放配置文件**：这样别人拿到脚本不用改代码，只改一个 JSON；将来换目录也只改这里。
 
@@ -147,7 +148,7 @@ s.cleanupPeriodDays = Math.max(Number(s.cleanupPeriodDays) || 0, 3650);
 
 const cmd = 'node "' + path.join(os.homedir(), '.claude', 'hooks', 'summarize.js') + '"';
 s.hooks = s.hooks || {};
-// SessionStart 负责开场清理孤儿摘要（见第 6 节），它不产生摘要，只是顺手扫一遍
+// SessionStart 负责开场整理：补总结改名/合并/漏掉的记录（第 6 节），按开关清理孤儿摘要（第 5 节）
 for (const ev of ['PreCompact', 'SessionEnd', 'SessionStart']) {
   s.hooks[ev] = s.hooks[ev] || [];
   // 已经装过就不重复添加
@@ -295,12 +296,14 @@ INDEX.md
 
 ### 5.2 它怎么工作
 
-Claude Code 的 `SessionStart` 钩子会在**每次打开 Claude Code 时**触发。脚本收到后起一个后台进程扫一遍 `~/.claude/hooks/summary-state/`：
+Claude Code 的 `SessionStart` 钩子会在**每次打开 Claude Code 时**触发。脚本收到后起一个后台进程，把 `~/.claude/projects/` 下所有 `.jsonl` 和 `~/.claude/hooks/summary-state/` 里登记的摘要对一遍：
 
 | 检查 | 处理 |
 |---|---|
 | 原始 `.jsonl` 还在 | 不动 |
-| 原始 `.jsonl` 没了，且摘要归属可确认 | 删 `.md`、删 state、从 `INDEX.md` 去掉那一行 |
+| 原始 `.jsonl` 改了名或挪了位置 | 认回来（按文件里第一条消息的 uuid），摘要跟着走，不删 |
+| 原始 `.jsonl` 没了，但内容被合并进了一个**还没总结**的文件 | 先留着，等那个文件复用了这份摘要再删 |
+| 原始 `.jsonl` 没了，内容也没有被别的待总结文件收进去，且摘要归属可确认 | 删 `.md`、删 state、从 `INDEX.md` 去掉那一行 |
 | 原始 `.jsonl` 没了，但归属确认不了 | 跳过，不删 |
 | 一条 `.jsonl` 都扫不到 | 整体放弃，防止环境不对时清空整个目录 |
 
@@ -321,14 +324,14 @@ Claude Code 的 `SessionStart` 钩子会在**每次打开 Claude Code 时**触�
 ### 5.4 手动执行
 
 ```bash
-# 预览：列出会删哪些，不删任何东西
+# 预览：列出会删哪些、会补总结哪些，不改任何东西
 node ~/.claude/hooks/summarize.js --sweep
 
-# 真删
+# 真执行：清理孤儿，并且不限数量地补总结全部待补文件（会调用模型，可能要一些时间）
 node ~/.claude/hooks/summarize.js --sweep --yes
 ```
 
-预览和实删走同一套判断，预览看到什么，`--yes` 就删什么。
+预览和执行走同一套判断，预览看到什么，`--yes` 就做什么。
 
 ### 5.5 验证
 
@@ -346,11 +349,63 @@ node ~/.claude/hooks/summarize.js --sweep --yes
 
 把 `summary-config.json` 里的 `deleteWithTranscript` 改成 `false`，或者直接删掉这个字段。已经删掉的摘要不会恢复，但之后不会再清。
 
-`SessionStart` 钩子留着也无害 —— 开关为 `false` 时脚本压根不会启动清理进程。
+`SessionStart` 钩子留着也无害 —— 开关为 `false` 时开场整理只做补总结（第 6 节），不删任何摘要，只会提示「原始记录已删除，总结保留」。
 
 ---
 
-## 6. 收尾并报告
+## 6. 改名、合并和漏掉的记录：开场补总结
+
+钩子只在压缩前和退出时总结**正在进行**的对话。下面几类记录没有钩子会管：
+
+- 你手动给 `.jsonl` 改了名（比如 `fork6.jsonl`），或挪到了别的项目目录
+- 用工具把几份 `.jsonl` 合并成一份（生成新文件，或追加到母文件后面）
+- 装这个功能之前就有的、或者因为别的原因从没触发过钩子的对话
+- 已总结过、但之后又长了内容、却没再触发钩子的文件
+
+每次打开 Claude Code，`SessionStart` 派发的后台进程会顺带把它们补上，**每次最多 `scanLimit` 个**（默认 3）。最近 10 分钟内还在写的文件先跳过——那多半是正在进行的对话，由它自己的钩子负责。
+
+### 6.1 怎么认记录
+
+摘要按**文件**登记，不靠文件名：
+
+| 情况 | 怎么认 | 结果 |
+|---|---|---|
+| 原生会话 `<UUID>.jsonl` | 文件名就是会话 ID | 和以前一样 |
+| 改名 / 移动 | 原路径不见了，新文件开头第一条消息的 uuid 和登记的一致 | 摘要跟过去，不重新总结；文件头里的原始记录路径会更新 |
+| 合并 / 复制出的新文件 | 不是任何已登记的文件 | 新登记一份，ID 是随机生成的 UUID，文件头注明「改名/合并的记录」 |
+
+文件名不是 UUID 时（比如 `fork7+8+9.jsonl`），**直接用文件名当标题**。优先级：文件名 > `/rename` 起的名字 > 模型起的标题。
+
+### 6.2 合并文件怎么复用已有摘要
+
+每份摘要的状态里记着两条消息的 uuid：开头那条（`anchor`）和总结到的最后一条（`lastUuid`）。总结一份文件时，脚本找出文件里所有「开头和结尾都对得上某份已有摘要」的片段：
+
+- 对得上的片段：直接把那份摘要的各段复制过来，段标题后加「·来自「原标题」」，**不调用模型**
+- 对不上的部分（真正的新内容）：才交给模型，内容太长会切块逐段总结（最多 6 块，再多只总结开头和结尾）
+
+所以把 fork7、fork8、fork9 合成一份时，已经总结过的部分零成本复用，只有没总结过的部分花钱。
+
+### 6.3 和删除清理怎么配合
+
+合并后你删掉了原始的几份 `.jsonl`：
+
+1. 下次打开时，如果合并文件还没总结，原来的摘要**先保留**（第 5.2 节表格第 3 行）
+2. 合并文件总结完、复用了它们之后，同一次开场的第二轮检查就会把原来的摘要删掉
+
+最终只剩合并文件一份摘要，内容不丢。
+
+### 6.4 手动执行
+
+```bash
+node ~/.claude/hooks/summarize.js --sweep         # 预览：待补哪些、为什么（还没有总结 / 有新增内容 / 改名后的原对话）
+node ~/.claude/hooks/summarize.js --sweep --yes   # 一次补完全部
+```
+
+首次装好时，历史上漏掉的对话可能有十几二十个。不着急就让它每次开场补 3 个；想一次补完就跑 `--yes`，大约每个文件 20~90 秒。
+
+---
+
+## 7. 收尾并报告
 
 清理临时文件（`_install-hooks.js` 等），然后按这个格式向用户汇报：
 
@@ -358,7 +413,7 @@ node ~/.claude/hooks/summarize.js --sweep --yes
 ✅ 对话自动总结已装好
 
 - 保存目录：<OUTPUT_DIR>
-- 触发时机：上下文压缩前 / 会话退出时 / 手动 /summary
+- 触发时机：上下文压缩前 / 会话退出时 / 手动 /summary / 打开时补总结改名、合并、漏掉的记录（每次最多 3 个）
 - 连带清理：<已开启（删对话时同步删摘要） / 未开启>
 - 配置文件：~/.claude/hooks/summary-config.json
 - 日志：~/.claude/hooks/summary-state/summarize.log
@@ -377,10 +432,17 @@ node ~/.claude/hooks/summarize.js --sweep --yes
 ## 附录 A：完整脚本 `summarize.js`
 
 ```javascript
-// 对话自动总结：PreCompact / SessionEnd hook 触发，后台调用 claude -p 生成凝练总结
+// 对话自动总结：PreCompact / SessionEnd / SessionStart hook 触发，后台调用 claude -p 生成凝练总结
+//
+// 总结按「对话文件」登记，而不是按文件名里的会话 ID：
+// - 原生会话（UUID.jsonl）、改过名的、用合并工具拼出来的 jsonl，都会被总结
+// - 改名/移动：靠文件里第一条消息的 uuid（anchor）认出是同一份记录，总结跟着走
+// - 合并：新文件里包含的、已经总结过的片段直接复用原总结，只对没总结过的部分调模型
+// - 删除：文件没了、内容也没被别的文件收进去，对应总结才删
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const crypto = require('crypto');
 const { spawn, spawnSync } = require('child_process');
 
 // 机器相关的设置放在同目录的 summary-config.json，代码本身不用改
@@ -390,13 +452,21 @@ try { CONFIG = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8').replace(/^﻿/, '
 const SUMMARY_DIR = CONFIG.outputDir || '';
 const STATE_DIR = path.join(os.homedir(), '.claude', 'hooks', 'summary-state');
 const LOG_FILE = path.join(STATE_DIR, 'summarize.log');
+const PROJECTS_ROOT = path.join(os.homedir(), '.claude', 'projects');
 const MODEL = CONFIG.model || 'haiku';
 // 原始记录没了（手动删文件，或在会话列表里删对话）时，是否连带删掉对应总结
 // 默认关闭：cleanupPeriodDays 到期时系统也会删原始记录，那种情况下不该跟着删总结
 const DELETE_WITH_TRANSCRIPT = CONFIG.deleteWithTranscript === true;
-const MAX_CHARS = 60000;   // 发给模型的对话文本上限，超出保留开头和结尾
+// 每次打开 Claude Code 时，后台最多补总结几个文件（改名、合并出来的、漏掉的）
+const SCAN_LIMIT = Number.isFinite(CONFIG.scanLimit) ? CONFIG.scanLimit : 3;
+const QUIET_MS = 10 * 60 * 1000;  // 最近 10 分钟还在写的文件先不补，可能是正在进行的对话
+const MAX_CHARS = 60000;   // 一次发给模型的对话文本上限
+const MAX_CHUNKS = 6;      // 补总结时一段内容最多切几块，超出保留开头和结尾
 const MIN_CHARS = 80;      // 新增内容太少就不总结
 const GUARD = 'CC_SUMMARY_CHILD';
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+// 总结用的 claude -p 以 STATE_DIR 为工作目录，它的项目目录不算用户对话
+const SELF_PROJECT = STATE_DIR.replace(/[^A-Za-z0-9]/g, '-');
 
 function log(msg) {
   try {
@@ -408,6 +478,12 @@ function log(msg) {
 function readStdin() {
   try { return fs.readFileSync(0, 'utf8').replace(/^﻿/, ''); } catch { return ''; }
 }
+
+const samePath = (a, b) => !!a && !!b && path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase();
+const stemOf = f => path.basename(f).replace(/\.jsonl$/i, '');
+// 不是 UUID 的文件名是用户自己起的（比如 fork7+8+9），直接当标题
+const nameTitle = f => (UUID.test(stemOf(f)) ? '' : stemOf(f));
+const exists = f => { try { return !!f && fs.existsSync(f); } catch { return false; } };
 
 function main() {
   if (process.env[GUARD]) return;               // 总结用的子进程自己也会触发 hook，直接跳过
@@ -421,12 +497,14 @@ function main() {
   if (args[0] === '--worker') return worker(JSON.parse(Buffer.from(args[1], 'base64').toString('utf8')));
   if (args[0] === '--manual') return manual(args[1] || process.cwd());
   if (args[0] === '--sweep') {
-    // 不带 --yes 只预览；带 --yes 才真删
-    console.log(sweepOrphans(!args.includes('--yes')));
+    // 不带 --yes 只预览；带 --yes 才真执行（不限数量地补总结）
+    const yes = args.includes('--yes');
+    console.log(reconcile({ preview: !yes, limit: Infinity }));
     return;
   }
   if (args[0] === '--sweep-run') {
-    try { const r = sweepOrphans(false); log(`开场清理：${r}`); } catch (e) { log(`开场清理失败：${e.message}`); }
+    try { log(`开场整理：${reconcile({ preview: false, limit: SCAN_LIMIT }).replace(/\n/g, ' | ')}`); }
+    catch (e) { log(`开场整理失败：${e && e.stack || e}`); }
     return;
   }
 
@@ -434,9 +512,8 @@ function main() {
   try { input = JSON.parse(readStdin() || '{}'); } catch (e) { log(`stdin 解析失败: ${e}`); return; }
   const ev = input.hook_event_name;
 
-  // 开场顺手清一遍孤儿总结：原始记录已不存在的，对应总结也删掉
-  // 这一步不依赖 transcript_path，所以放在下面的检查之前；后台跑，不拖慢启动
-  if (DELETE_WITH_TRANSCRIPT && ev === 'SessionStart') {
+  // 开场在后台整理一遍：跟随改名、补总结合并文件、清理孤儿总结。不拖慢启动
+  if (ev === 'SessionStart') {
     const sweep = spawn(process.execPath, [__filename, '--sweep-run'],
       { detached: true, stdio: 'ignore', windowsHide: true });
     sweep.unref();
@@ -444,8 +521,8 @@ function main() {
 
   if (!input.transcript_path) { log(`hook 缺少 transcript_path: ${JSON.stringify(input).slice(0, 200)}`); return; }
   const REASONS = { prompt_input_exit: '退出时', logout: '登出时', clear: '/clear 时', other: '会话结束时' };
-  const trigger = ev === 'PreCompact'
-    ? (input.trigger === 'manual' ? '手动压缩前' : '自动压缩前')
+  const trigger = ev === 'PreCompact' ? (input.trigger === 'manual' ? '手动压缩前' : '自动压缩前')
+    : ev === 'SessionStart' ? '开始时'
     : (REASONS[input.reason] || '退出时');
   const job = { sessionId: input.session_id, transcript: input.transcript_path, cwd: input.cwd, trigger };
   log(`收到 ${ev}（${trigger}）session=${input.session_id}，转后台处理`);
@@ -457,105 +534,337 @@ function main() {
 
 // /summary 命令：找当前项目最近修改的 jsonl，同步总结并打印结果
 function manual(cwd) {
-  const dir = path.join(os.homedir(), '.claude', 'projects', cwd.replace(/[^A-Za-z0-9]/g, '-'));
+  const dir = path.join(PROJECTS_ROOT, cwd.replace(/[^A-Za-z0-9]/g, '-'));
   let files = [];
   try { files = fs.readdirSync(dir).filter(f => f.endsWith('.jsonl')); } catch {}
   if (!files.length) { console.log(`没找到对话记录：${dir}`); return; }
   files.sort((a, b) => fs.statSync(path.join(dir, b)).mtimeMs - fs.statSync(path.join(dir, a)).mtimeMs);
-  const job = { sessionId: files[0].replace(/\.jsonl$/, ''), transcript: path.join(dir, files[0]), cwd, trigger: '手动总结' };
+  const job = { transcript: path.join(dir, files[0]), cwd, trigger: '手动总结' };
   const out = worker(job);
   console.log(out || '没有新内容需要总结（距上次总结后新增内容太少）。');
 }
 
+// 同一个文件可能同时触发多次（压缩 + 退出 + 开场补总结），按文件路径加锁排队
 function worker(job) {
   fs.mkdirSync(STATE_DIR, { recursive: true });
-  const lock = path.join(STATE_DIR, `${job.sessionId}.lock`);
-  if (!acquireLock(lock)) { log(`锁超时，跳过 ${job.sessionId}`); return null; }
+  const h = crypto.createHash('sha1').update(path.resolve(job.transcript || '').toLowerCase()).digest('hex').slice(0, 16);
+  const lock = path.join(STATE_DIR, `file-${h}.lock`);
+  const label = job.sessionId || stemOf(job.transcript || '');
+  if (!acquireLock(lock, 120)) { log(`锁超时，跳过 ${label}`); return null; }
   try {
     return summarize(job);
   } catch (e) {
-    log(`失败 ${job.sessionId}: ${e && e.stack || e}`);
+    log(`失败 ${label}: ${e && e.stack || e}`);
     return null;
   } finally {
     try { fs.unlinkSync(lock); } catch {}
   }
 }
 
-// 同一对话可能同时触发两次（压缩 + 退出），用锁文件排队
-function acquireLock(lock) {
-  for (let i = 0; i < 120; i++) {
+function acquireLock(lock, tries) {
+  for (let i = 0; i < tries; i++) {
     try { fs.writeFileSync(lock, String(process.pid), { flag: 'wx' }); return true; }
     catch {
-      try { if (Date.now() - fs.statSync(lock).mtimeMs > 10 * 60 * 1000) fs.unlinkSync(lock); } catch {}
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1000);
+      try { if (Date.now() - fs.statSync(lock).mtimeMs > 30 * 60 * 1000) fs.unlinkSync(lock); } catch {}
+      if (i < tries - 1) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1000);
     }
   }
   return false;
 }
 
+// ---- 状态 ----
+// summary-state/<key>.json：key 对原生会话就是会话 ID，对改名/合并文件是随机 UUID
+// 字段：transcript 对话文件路径、anchor 第一条消息 uuid、lastUuid 已总结到的最后一条、
+//       lines 已总结行数、size 总结时的文件大小、checkedSize 检查过但内容太少时的大小、file 总结 md、title
+function loadStates() {
+  let names = [];
+  try { names = fs.readdirSync(STATE_DIR).filter(f => f.endsWith('.json')); } catch {}
+  const out = [];
+  for (const n of names) {
+    const key = n.slice(0, -5);
+    if (!UUID.test(key)) continue;
+    try { out.push({ ...JSON.parse(fs.readFileSync(path.join(STATE_DIR, n), 'utf8')), key }); } catch {}
+  }
+  return out;
+}
+
+function saveState(s) {
+  const { key, ...rest } = s;
+  fs.writeFileSync(path.join(STATE_DIR, `${key}.json`), JSON.stringify(rest, null, 2), 'utf8');
+}
+
+function removeState(key) {
+  try { fs.unlinkSync(path.join(STATE_DIR, `${key}.json`)); } catch {}
+  try { fs.unlinkSync(path.join(STATE_DIR, `${key}.lock`)); } catch {}
+}
+
+// ---- 读对话文件 ----
+function readLines(file) {
+  const raw = fs.readFileSync(file, 'utf8');
+  const lines = raw.split('\n');
+  if (!raw.endsWith('\n')) lines.pop();         // 最后一行可能还没写完
+  return lines;
+}
+
+// 整个文件过一遍：每行的 uuid / sessionId，以及标题、起始时间等文件级信息
+function scanFile(file) {
+  const lines = readLines(file);
+  const uuids = new Array(lines.length).fill(null);
+  const sids = new Array(lines.length).fill(null);
+  const idx = new Map();
+  const info = { aiTitle: '', customTitle: '', firstUser: '', firstTs: '', cwd: '' };
+  lines.forEach((line, i) => {
+    let o; try { o = JSON.parse(line); } catch { return; }
+    if (!o || typeof o !== 'object') return;
+    if (typeof o.uuid === 'string') { uuids[i] = o.uuid; if (!idx.has(o.uuid)) idx.set(o.uuid, i); }
+    if (typeof o.sessionId === 'string') sids[i] = o.sessionId;
+    if (o.type === 'ai-title' && o.aiTitle) info.aiTitle = o.aiTitle;
+    // /rename 起的名字：取最后一次，优先级高于模型标题
+    if (o.type === 'custom-title' && typeof o.customTitle === 'string') info.customTitle = o.customTitle.trim();
+    if ((o.type === 'user' || o.type === 'assistant') && !o.isSidechain && !o.isMeta && o.message) {
+      if (!info.firstTs && o.timestamp) info.firstTs = o.timestamp;
+      if (!info.cwd && o.cwd) info.cwd = o.cwd;
+      if (o.type === 'user' && !info.firstUser) info.firstUser = extractText(o.message.content);
+    }
+  });
+  return { lines, uuids, sids, idx, info, anchor: uuids.find(Boolean) || '' };
+}
+
+function lastUuidBefore(uuids, end) {
+  for (let i = Math.min(end, uuids.length) - 1; i >= 0; i--) if (uuids[i]) return uuids[i];
+  return '';
+}
+
+// 只取 [from, to) 行里用户和助手的文字，以及碰过的文件
+function extractRange(lines, from, to) {
+  const r = { messages: [], files: [] };
+  for (let i = from; i < to; i++) {
+    let o; try { o = JSON.parse(lines[i]); } catch { continue; }
+    if (!o || (o.type !== 'user' && o.type !== 'assistant')) continue;
+    if (o.isSidechain || o.isMeta || !o.message) continue;
+    if (o.message.tool_use_result === undefined && Array.isArray(o.message.content)) {
+      for (const b of o.message.content) {
+        if (!b || b.type !== 'tool_use' || !b.input) continue;
+        const p = b.input.file_path || b.input.path || b.input.notebook_path;
+        if (p && typeof p === 'string') r.files.push(p);
+      }
+    }
+    const text = extractText(o.message.content);
+    if (text) r.messages.push(`【${o.type === 'user' ? '用户' : '助手'}】${text}`);
+  }
+  return r;
+}
+
+function extractText(content) {
+  let s = typeof content === 'string' ? content
+    : Array.isArray(content) ? content.filter(b => b && b.type === 'text').map(b => b.text).join('\n') : '';
+  s = s.replace(/<(system-reminder|local-command-caveat|local-command-stdout|command-name|command-message|command-args)>[\s\S]*?<\/\1>/g, '');
+  return s.trim();
+}
+
+// 长内容切块：每块不超过 MAX_CHARS；单条消息太长先截断
+function chunkMessages(msgs) {
+  const chunks = [];
+  let cur = [], len = 0;
+  for (const m0 of msgs) {
+    const m = m0.length > MAX_CHARS ? m0.slice(0, MAX_CHARS / 2) + '\n……\n' + m0.slice(-MAX_CHARS / 4) : m0;
+    if (len + m.length > MAX_CHARS && cur.length) { chunks.push(cur.join('\n\n')); cur = []; len = 0; }
+    cur.push(m); len += m.length + 2;
+  }
+  if (cur.length) chunks.push(cur.join('\n\n'));
+  return chunks;
+}
+
+// 单次调用：超长时保留开头和结尾（钩子触发的日常总结用这个，保持一次一段）
+function truncateBody(body) {
+  return body.length > MAX_CHARS
+    ? body.slice(0, MAX_CHARS / 2) + '\n\n……（中间省略）……\n\n' + body.slice(-MAX_CHARS / 2)
+    : body;
+}
+
+// 在 [from, N) 里找出已经被别的总结覆盖过的片段（合并进来的对话），其余是要调模型的空白段
+function planSegments(states, selfKey, sc, from) {
+  const N = sc.lines.length;
+  const cands = [];
+  for (const s of states) {
+    if (s.key === selfKey || !s.anchor || !s.lastUuid || !exists(s.file)) continue;
+    const a = sc.idx.get(s.anchor), b = sc.idx.get(s.lastUuid);
+    if (a === undefined || b === undefined || a < from || b < a) continue;
+    cands.push({ s, a, b });
+  }
+  // 起点靠前的优先，同起点取覆盖最长的（比如 fork7+8+9 整个被更大的合并文件收进去）
+  cands.sort((x, y) => x.a - y.a || (y.b - y.a) - (x.b - x.a));
+  const segs = [];
+  let pos = from;
+  for (const c of cands) {
+    if (c.a < pos) continue;
+    if (c.a > pos) segs.push({ type: 'gap', from: pos, to: c.a });
+    segs.push({ type: 'reuse', state: c.s, from: c.a, to: c.b + 1 });
+    pos = c.b + 1;
+  }
+  if (pos < N) segs.push({ type: 'gap', from: pos, to: N });
+  return segs;
+}
+
 function summarize(job) {
   // 会话可能一条消息都没发就退出，jsonl 根本没生成，这种情况直接跳过
-  if (!job.transcript || !fs.existsSync(job.transcript)) {
-    log(`对话文件不存在，跳过 ${job.sessionId}`);
+  if (!exists(job.transcript)) {
+    log(`对话文件不存在，跳过 ${job.sessionId || stemOf(job.transcript || '')}`);
     return null;
   }
-  const stateFile = path.join(STATE_DIR, `${job.sessionId}.json`);
-  let state = { lines: 0 };
-  try { state = JSON.parse(fs.readFileSync(stateFile, 'utf8')); } catch {}
+  const transcript = path.resolve(job.transcript);
+  const states = loadStates();
+  const sc = scanFile(transcript);
+  const N = sc.lines.length;
+  const size = fs.statSync(transcript).size;
 
-  const t = parseTranscript(job.transcript, state.lines || 0);
-  let body = t.messages.join('\n\n');
-  if (body.length < MIN_CHARS) { log(`新增内容太少，跳过 ${job.sessionId}`); return null; }
-  if (body.length > MAX_CHARS) {
-    body = body.slice(0, MAX_CHARS / 2) + '\n\n……（中间省略）……\n\n' + body.slice(-MAX_CHARS / 2);
+  // 找这个文件的总结：先按路径；找不到再看是不是改了名（原文件已不在、开头 uuid 相同）
+  let self = states.find(s => samePath(s.transcript, transcript));
+  if (!self && sc.anchor) {
+    const moved = states.filter(s => s.anchor === sc.anchor && !exists(s.transcript)
+      && (!s.lastUuid || sc.idx.has(s.lastUuid)));
+    if (moved.length === 1) {
+      self = moved[0];
+      log(`跟随改名/移动 ${path.basename(self.transcript || '')} -> ${path.basename(transcript)}`);
+    }
+  }
+  if (!self) {
+    const stem = stemOf(transcript);
+    const key = UUID.test(stem) && !states.some(s => s.key.toLowerCase() === stem.toLowerCase())
+      ? stem : crypto.randomUUID();
+    self = { key };
+  }
+  const moved = !samePath(self.transcript, transcript);
+  self.transcript = transcript;
+  self.anchor = sc.anchor;
+  const label = `${stemOf(transcript).slice(0, 20)}(${self.key.slice(0, 8)})`;
+
+  // 已总结到哪：优先按 lastUuid 定位（合并/改名后行号会变），老状态退回按行数
+  let from = 0, keepOwn = true;
+  if (self.lastUuid) {
+    const i = sc.idx.get(self.lastUuid);
+    if (i === undefined) { from = 0; keepOwn = false; log(`内容对不上上次的位置，整份重新总结 ${label}`); }
+    else from = i + 1;
+  } else if (self.lines) {
+    if (self.lines <= N) from = self.lines; else { from = 0; keepOwn = false; }
   }
 
-  // 先读旧文件（拿概览和旧文件列表），再调模型
-  const oldFile = state.file && fs.existsSync(state.file) ? state.file : null;
-  const parsed = oldFile ? parseMd(fs.readFileSync(oldFile, 'utf8')) : { sections: [] };
-  const overviewOld = blockBody(parsed.sections, '概览');
-  const filesOld = blockBody(parsed.sections, '涉及文件')
-    .split('\n').map(s => s.replace(/^-\s*/, '').trim()).filter(Boolean);
-  const bodySections = parsed.sections.filter(s => s.title !== '概览' && s.title !== '涉及文件');
+  const oldFile = exists(self.file) ? self.file : null;
+  const parsed = oldFile && keepOwn ? parseMd(fs.readFileSync(oldFile, 'utf8')) : { sections: [] };
+  let overview = blockBody(parsed.sections, '概览');
+  let files = blockBody(parsed.sections, '涉及文件').split('\n').map(s => s.replace(/^-\s*/, '').trim()).filter(Boolean);
+  const sections = parsed.sections.filter(s => s.title !== '概览' && s.title !== '涉及文件');
 
-  const out = callClaude(body, overviewOld, state.title);
-  if (!out) return null;
+  const segs = planSegments(states, self.key, sc, from);
+  const gapTexts = segs.filter(g => g.type === 'gap').map(g => ({ g, ex: extractRange(sc.lines, g.from, g.to) }));
+  const gapChars = gapTexts.reduce((n, x) => n + x.ex.messages.join('\n\n').length, 0);
+  const hasReuse = segs.some(g => g.type === 'reuse');
+  const fixedTitle = nameTitle(transcript) || sc.info.customTitle;
 
-  // 文件名：日期 + 标题 + 8 位 ID。标题由模型随对话演进重写，改名时同步更新
-  const titleNow = out.title && out.title !== '无' ? out.title : (t.title || '未命名对话');
-  const proj = t.cwd || job.cwd;
-  let file = oldFile || path.join(SUMMARY_DIR, buildFileName(t, job.sessionId, titleNow, proj));
+  if (!hasReuse && gapChars < MIN_CHARS) {
+    // 内容不够总结：记下检查过的大小，避免每次开场都重读；改名/挪位置的话顺手把总结的名字和文件头改了
+    self.checkedSize = size;
+    if (oldFile && (moved || (fixedTitle && fixedTitle !== self.title))) {
+      const r = rewriteHeader(self, sc, job, fixedTitle || self.title);
+      saveState(self);
+      return r;
+    }
+    if (oldFile || !self.file) saveState(self);
+    log(`新增内容太少，跳过 ${label}`);
+    return null;
+  }
+
+  const when = fmtTime(new Date());
+  let title = self.title || '';
+  let modelCalled = false;
+  const reusedOverviews = [];
+  for (const seg of segs) {
+    if (seg.type === 'reuse') {
+      const src = parseMd(fs.readFileSync(seg.state.file, 'utf8'));
+      const srcTitle = seg.state.title || stemOf(seg.state.file);
+      for (const s of src.sections) {
+        if (s.title === '概览' || s.title === '涉及文件') continue;
+        sections.push({ title: s.title.includes('·来自「') ? s.title : `${s.title}·来自「${srcTitle}」`, body: s.body });
+      }
+      files.push(...blockBody(src.sections, '涉及文件').split('\n').map(s => s.replace(/^-\s*/, '').trim()).filter(Boolean));
+      const ov = blockBody(src.sections, '概览');
+      if (ov) reusedOverviews.push(`（${srcTitle}）${ov}`);
+      if (!title) title = srcTitle;
+      log(`复用已有总结「${srcTitle}」 -> ${label}`);
+      continue;
+    }
+    const { ex } = gapTexts.find(x => x.g === seg);
+    files.push(...ex.files);
+    const text = ex.messages.join('\n\n');
+    if (text.length < MIN_CHARS) continue;
+    // 钩子触发的日常总结一次一段；开场补总结（改名/合并文件）内容可能很长，切块逐段总结
+    let chunks = job.chunked ? chunkMessages(ex.messages) : [truncateBody(text)];
+    if (chunks.length > MAX_CHUNKS) {
+      log(`内容太长（${chunks.length} 块），只总结开头和结尾各 ${MAX_CHUNKS / 2} 块 ${label}`);
+      chunks = [...chunks.slice(0, MAX_CHUNKS / 2), ...chunks.slice(-MAX_CHUNKS / 2)];
+    }
+    for (let k = 0; k < chunks.length; k++) {
+      // 前面复用了别的总结，就把它们的概览一起交给模型重写成整体概览
+      const ovIn = [overview, ...reusedOverviews.splice(0)].filter(Boolean).join('\n');
+      const out = callClaude(chunks[k], ovIn, fixedTitle || title);
+      if (!out) return null;                     // 失败不落盘，下次再试
+      modelCalled = true;
+      if (!fixedTitle && out.title && out.title !== '无') title = out.title;
+      overview = out.overview || ovIn;
+      const lines = [`**做了什么**：${out.did}`, `**结论**：${out.concl}`];
+      if (out.decision && out.decision !== '无') lines.push(`**决策**：${out.decision}`);
+      if (out.keywords) lines.push(`**关键词**：${out.keywords}`);
+      const part = chunks.length > 1 ? ` ${k + 1}/${chunks.length}` : '';
+      sections.push({ title: `${when}（${job.trigger || '补充总结'}${part}）`, body: `\n${lines.join('\n')}\n` });
+    }
+  }
+  if (reusedOverviews.length) overview = [overview, ...reusedOverviews].filter(Boolean).join('\n\n');
+
+  // 标题优先级：用户起的文件名 > /rename 的名字 > 模型标题 > Claude Code 自动标题
+  const titleNow = fixedTitle || title || sc.info.aiTitle || '未命名对话';
+  const proj = sc.info.cwd || job.cwd;
+  let file = oldFile || path.join(SUMMARY_DIR, buildFileName(sc.info, self.key, titleNow, proj));
   if (oldFile) {
-    const wanted = path.join(path.dirname(oldFile), buildFileName(t, job.sessionId, titleNow, proj));
+    const wanted = path.join(path.dirname(oldFile), buildFileName(sc.info, self.key, titleNow, proj));
     // 目标名已被别的文件占用时保持原名，不覆盖
-    if (wanted !== oldFile && !fs.existsSync(wanted)) {
+    if (!samePath(wanted, oldFile) && !exists(wanted)) {
       try { fs.renameSync(oldFile, wanted); file = wanted; log(`改名 ${path.basename(oldFile)} -> ${path.basename(wanted)}`); }
       catch (e) { log(`改名失败: ${e.message}`); }
     }
   }
 
-  const when = fmtTime(new Date());
-  // 决策留空就不写这一行；关键词始终占一行
-  const lines = [`**做了什么**：${out.did}`, `**结论**：${out.concl}`];
-  if (out.decision && out.decision !== '无') lines.push(`**决策**：${out.decision}`);
-  if (out.keywords) lines.push(`**关键词**：${out.keywords}`);
-  const section = lines.join('\n');
-  bodySections.push({ title: `${when}（${job.trigger}）`, body: `\n${section}\n` });
-
-  // 涉及文件：本次新增的 + 之前记录的，去掉总结目录自身的文件（含旧版本残留）
+  // 涉及文件：去重，去掉总结目录自身的文件
   const inSummaryDir = p => path.resolve(p).startsWith(path.resolve(SUMMARY_DIR));
-  const files = [...new Set([...filesOld, ...t.files])].filter(p => !inSummaryDir(p)).slice(0, 60);
-  const overview = out.overview || overviewOld;
-  // 文件头每次重建，旧格式的总结文件会顺带升级
-  writeSummary(file, buildHeader(t, job, titleNow), overview, files, bodySections);
+  files = [...new Set(files)].filter(p => !inSummaryDir(p)).slice(0, 60);
+  writeSummary(file, buildHeader(sc.info, transcript, self.key, titleNow, job.cwd), overview, files, sections);
 
-  fs.writeFileSync(stateFile, JSON.stringify({ lines: t.totalLines, file, title: titleNow, transcript: job.transcript }, null, 2), 'utf8');
-  updateIndex({
-    sessionId: job.sessionId, title: titleNow, cwd: t.cwd || job.cwd,
-    date: when.slice(0, 10), overview, fileName: path.basename(file),
-  });
-  log(`已写入 ${file}`);
-  return `已写入：${file}\n\n## ${when}（${job.trigger}）\n${section}\n`;
+  Object.assign(self, { lines: N, lastUuid: lastUuidBefore(sc.uuids, N), size, checkedSize: size, file, title: titleNow });
+  saveState(self);
+  updateIndex({ key: self.key, title: titleNow, cwd: proj, date: when.slice(0, 10), overview, fileName: path.basename(file) });
+  log(`已写入 ${file}${modelCalled ? '' : '（全部复用已有总结）'}`);
+  const last = sections[sections.length - 1];
+  return `已写入：${file}\n\n## ${last.title}\n${last.body.trim()}\n`;
+}
+
+// 不调模型，只重建文件头（标题、原始记录路径），必要时给 md 改名
+function rewriteHeader(self, sc, job, title) {
+  const oldFile = self.file;
+  const proj = sc.info.cwd || job.cwd;
+  let file = oldFile;
+  const wanted = path.join(path.dirname(oldFile), buildFileName(sc.info, self.key, title, proj));
+  if (!samePath(wanted, oldFile) && !exists(wanted)) {
+    try { fs.renameSync(oldFile, wanted); file = wanted; log(`改名 ${path.basename(oldFile)} -> ${path.basename(wanted)}`); }
+    catch (e) { log(`改名失败: ${e.message}`); }
+  }
+  const parsed = parseMd(fs.readFileSync(file, 'utf8'));
+  const overview = blockBody(parsed.sections, '概览');
+  const files = blockBody(parsed.sections, '涉及文件').split('\n').map(s => s.replace(/^-\s*/, '').trim()).filter(Boolean);
+  const sections = parsed.sections.filter(s => s.title !== '概览' && s.title !== '涉及文件');
+  writeSummary(file, buildHeader(sc.info, self.transcript, self.key, title, job.cwd), overview, files, sections);
+  self.file = file; self.title = title;
+  updateIndex({ key: self.key, title, cwd: proj, date: fmtTime(new Date()).slice(0, 10), overview, fileName: path.basename(file) });
+  log(`更新文件头 ${path.basename(file)}`);
+  return `已更新总结的名称/位置：${file}\n`;
 }
 
 // 把 md 拆成「标题下方的文件头」+ 各个 ## 段落，便于重排
@@ -588,12 +897,11 @@ function writeSummary(file, header, overview, files, sections) {
 // 所有对话的索引，一行一个，便于整体浏览和交给其他 AI
 function updateIndex(info) {
   const idx = path.join(SUMMARY_DIR, 'INDEX.md');
+  const sid = `<!-- sid:${info.key.slice(0, 8)} -->`;
   const line = `- ${info.date} · **${info.title || '未命名对话'}** · ${projectTag(info.cwd)} · ` +
-    `${(info.overview || '').replace(/\s+/g, ' ').slice(0, 90)} · [${info.fileName}](${encodeURI(info.fileName)}) ` +
-    `<!-- sid:${info.sessionId.slice(0, 8)} -->`;
+    `${(info.overview || '').replace(/\s+/g, ' ').slice(0, 90)} · [${info.fileName}](${encodeURI(info.fileName)}) ${sid}`;
   let content = '';
   try { content = fs.readFileSync(idx, 'utf8'); } catch {}
-  const sid = `<!-- sid:${info.sessionId.slice(0, 8)} -->`;
   const lines = content.split('\n').filter(l => !l.includes(sid));
   const items = lines.filter(l => l.startsWith('- '));
   const head = lines.filter(l => !l.startsWith('- '));
@@ -602,178 +910,244 @@ function updateIndex(info) {
   fs.writeFileSync(idx, `${headText}\n\n${items.join('\n')}\n`, 'utf8');
 }
 
+// 从 INDEX.md 里去掉某个对话那一行
+function dropIndex(key) {
+  const idx = path.join(SUMMARY_DIR, 'INDEX.md');
+  let content = '';
+  try { content = fs.readFileSync(idx, 'utf8'); } catch { return; }
+  const sid = `<!-- sid:${key.slice(0, 8)} -->`;
+  const kept = content.split('\n').filter(l => !l.includes(sid));
+  if (kept.length === content.split('\n').length) return;
+  fs.writeFileSync(idx, kept.join('\n'), 'utf8');
+}
+
 // 项目路径取两级：父目录 / 项目名，例如 cc / EverydayConversation
 function projectTag(cwd) {
   const parts = String(cwd || '').split(/[\\/]/).filter(Boolean);
   return parts.slice(-2).join(' / ') || '未知项目';
 }
 
-// ---- 孤儿总结清理 ----
-// 原始记录已不存在的总结就是孤儿：你在会话列表里删了对话，或者手动删了那个 jsonl。
-// 做法很轻：每次开 Claude Code 时后台扫一遍，扫到孤儿就清掉。
+// ---- 开场整理 ----
+// 每次开 Claude Code 时后台跑一遍：
+// 1. 补齐老状态缺的 anchor / lastUuid（一次性）
+// 2. 原始记录不见了的总结：改了名 → 跟过去；内容被合并进别的还没总结的文件 → 先留着等复用；否则才删
+// 3. 改名的、合并出来的、漏掉的、长大了的文件，补总结（每次最多 SCAN_LIMIT 个）
 // fail closed —— 扫描失败、归属对不上，都当作「不确定」，宁可不删。
 
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-// 列出所有还活着的会话 ID。读不到就抛错，绝不当成「全都没了」
-function inventoryTranscripts() {
-  const root = path.join(os.homedir(), '.claude', 'projects');
-  if (!fs.lstatSync(root).isDirectory()) throw new Error(`${root} 不是目录`);
-  const ids = new Set();
-  for (const d of fs.readdirSync(root)) {
-    const dir = path.join(root, d);
+// 列出所有对话文件（项目目录下第一层的 jsonl）。根目录读不到就抛错，绝不当成「全都没了」
+function listTranscripts() {
+  if (!fs.lstatSync(PROJECTS_ROOT).isDirectory()) throw new Error(`${PROJECTS_ROOT} 不是目录`);
+  const out = [];
+  for (const d of fs.readdirSync(PROJECTS_ROOT)) {
+    if (d === SELF_PROJECT) continue;
+    const dir = path.join(PROJECTS_ROOT, d);
     let st;
     try { st = fs.lstatSync(dir); } catch { continue; }
     if (!st.isDirectory()) continue;
-    let files = [];
-    try { files = fs.readdirSync(dir); } catch { continue; }
-    for (const f of files) if (f.endsWith('.jsonl')) ids.add(f.slice(0, -6).toLowerCase());
+    let names = [];
+    try { names = fs.readdirSync(dir); } catch { continue; }
+    for (const f of names) {
+      if (!f.toLowerCase().endsWith('.jsonl')) continue;
+      const p = path.join(dir, f);
+      try { const s = fs.lstatSync(p); if (s.isFile()) out.push({ path: p, size: s.size, mtimeMs: s.mtimeMs }); } catch {}
+    }
   }
-  return ids;
+  return out;
 }
 
-// 只删登记在案、且正文写死了完整会话 ID 的 md。
+// 只删登记在案、且正文写死了完整 ID 的 md。
 // 这样总结目录里你手写的笔记（比如那份配置指南）永远不会被碰到
-function isOwnedSummary(md, sessionId) {
-  if (!md || !fs.existsSync(md)) return false;
+function isOwnedSummary(md, key) {
+  if (!exists(md)) return false;
   if (path.dirname(path.resolve(md)) !== path.resolve(SUMMARY_DIR)) return false;
   if (path.extname(md) !== '.md') return false;
-  try { return fs.readFileSync(md, 'utf8').includes(`- 对话 ID：${sessionId}`); }
+  try { return fs.readFileSync(md, 'utf8').includes(`- 对话 ID：${key}`); }
   catch { return false; }
 }
 
-// preview=true 只报告不删
-function sweepOrphans(preview) {
-  let alive;
-  try { alive = inventoryTranscripts(); }
-  catch (e) { return `读不到原始记录目录，本次不清理：${e.message}`; }
-  if (!alive.size) return '一条原始记录都没找到，为避免误删，本次不清理';
+function reconcile({ preview, limit }) {
+  let list;
+  try { list = listTranscripts(); }
+  catch (e) { return `读不到原始记录目录，本次不整理：${e.message}`; }
+  if (!list.length) return '一条原始记录都没找到，为避免误删，本次不整理';
 
-  let states = [];
-  try { states = fs.readdirSync(STATE_DIR).filter(f => f.endsWith('.json')); } catch {}
+  fs.mkdirSync(STATE_DIR, { recursive: true });
+  const glock = path.join(STATE_DIR, 'reconcile.lock');
+  if (!preview && !acquireLock(glock, 1)) return '另一个整理正在进行，本次跳过';
+  try {
+    const out = [];
+    let states = loadStates();
+    backfill(states, list, preview);
 
+    // 第一轮：分类不见了的总结，删掉确定的孤儿
+    let plan = classify(states, list);
+    out.push(...applyOrphans(plan, preview));
+
+    // 补总结
+    const queue = plan.queue.slice(0, limit);
+    if (plan.queue.length) {
+      out.push(`待补总结 ${plan.queue.length} 个${plan.queue.length > queue.length ? `，本次处理 ${queue.length} 个` : ''}：`);
+      for (const f of plan.queue) out.push(`  ${queue.includes(f) ? '·' : '…'} ${path.basename(path.dirname(f.path))}${path.sep}${path.basename(f.path)}（${f.why}）`);
+    }
+    if (preview) {
+      out.push('', '以上是预览，什么都没改。加 --yes 才执行（不限数量地补总结，可能要一些时间）。');
+      return out.join('\n') || '没有要处理的';
+    }
+    for (const f of queue) {
+      const r = worker({ transcript: f.path, trigger: '补充总结', chunked: true });
+      out.push(r ? `已总结：${path.basename(f.path)}` : `未写入：${path.basename(f.path)}（见日志）`);
+    }
+
+    // 第二轮：刚补完总结，之前「等复用」的孤儿现在可以删了
+    if (queue.length) {
+      states = loadStates();
+      plan = classify(states, listTranscripts());
+      out.push(...applyOrphans(plan, false));
+    }
+    return out.length ? out.join('\n') : '没有要处理的：原始记录都在，也都总结过了';
+  } finally {
+    if (!preview) try { fs.unlinkSync(glock); } catch {}
+  }
+}
+
+// 老状态没有 anchor / lastUuid / size，补一次
+function backfill(states, list, preview) {
+  let rawCache = null;
+  for (const s of states) {
+    if (s.anchor && s.lastUuid && s.size !== undefined) continue;
+    try {
+      if (exists(s.transcript)) {
+        const sc = scanFile(s.transcript);
+        if (!s.anchor) s.anchor = sc.anchor;
+        if (!s.lastUuid) s.lastUuid = lastUuidBefore(sc.uuids, Math.min(s.lines || sc.lines.length, sc.lines.length));
+        if (s.size === undefined) {
+          // 状态写入之后对话文件没再动过，就算已经总结完了
+          const t = fs.statSync(s.transcript), m = fs.statSync(path.join(STATE_DIR, `${s.key}.json`));
+          s.size = t.mtimeMs <= m.mtimeMs ? t.size : 0;
+        }
+      } else if (!s.anchor && UUID.test(s.key)) {
+        // 原文件已经不在了：去别的文件里按会话 ID 找它的内容（比如被合并进了 fork 文件）
+        if (!rawCache) rawCache = new Map();
+        for (const f of list) {
+          let raw = rawCache.get(f.path);
+          if (raw === undefined) { try { raw = fs.readFileSync(f.path, 'utf8'); } catch { raw = ''; } rawCache.set(f.path, raw); }
+          if (!raw.includes(`"sessionId":"${s.key}"`)) continue;
+          const sc = scanFile(f.path);
+          let first = '', last = '';
+          sc.sids.forEach((sid, i) => { if (sid === s.key && sc.uuids[i]) { if (!first) first = sc.uuids[i]; last = sc.uuids[i]; } });
+          if (first) { s.anchor = first; s.lastUuid = last; break; }
+        }
+        if (!s.anchor) continue;
+      } else continue;
+      if (!preview) saveState(s);
+    } catch (e) { log(`补齐状态失败 ${s.key}: ${e.message}`); }
+  }
+}
+
+function classify(states, list) {
+  const now = Date.now();
+  const claimed = new Map();                       // 路径 -> 状态
+  for (const s of states) if (exists(s.transcript)) claimed.set(path.resolve(s.transcript).toLowerCase(), s);
+  const keyOf = f => path.resolve(f.path).toLowerCase();
+  const recent = f => now - f.mtimeMs < QUIET_MS;
+  const anchorCache = new Map();
+  const anchorOf = f => {
+    if (!anchorCache.has(f.path)) {
+      let a = '';
+      try {
+        const fd = fs.openSync(f.path, 'r'); const buf = Buffer.alloc(Math.min(f.size, 512 * 1024));
+        fs.readSync(fd, buf, 0, buf.length, 0); fs.closeSync(fd);
+        for (const line of buf.toString('utf8').split('\n')) {
+          try { const o = JSON.parse(line); if (o && typeof o.uuid === 'string') { a = o.uuid; break; } } catch {}
+        }
+      } catch {}
+      anchorCache.set(f.path, a);
+    }
+    return anchorCache.get(f.path);
+  };
+  const rawHas = (f, ids) => { try { const raw = fs.readFileSync(f.path, 'utf8'); return ids.every(id => raw.includes(`"uuid":"${id}"`)); } catch { return false; } };
+
+  // 需要（重新）总结的文件
+  const pending = [];
+  for (const f of list) {
+    const s = claimed.get(keyOf(f));
+    if (!s) pending.push({ ...f, why: '还没有总结' });
+    else if (f.size > Math.max(s.size || 0, s.checkedSize || 0)) pending.push({ ...f, why: '有新增内容' });
+  }
+
+  const orphans = [], waiting = [], adoptTargets = new Set();
+  for (const s of states) {
+    if (exists(s.transcript)) continue;
+    const ids = [s.anchor, s.lastUuid].filter(Boolean);
+    let target = null, inPending = false;
+    if (ids.length === 2) {
+      // 改名/移动：没被占用的文件，开头就是它，并且包含它总结到的最后一条
+      const moved = list.filter(f => !claimed.has(keyOf(f)) && anchorOf(f) === s.anchor && rawHas(f, ids));
+      if (moved.length === 1) target = moved[0];
+      else inPending = [...pending, ...list.filter(recent)].some(f => rawHas(f, ids));
+    }
+    if (target) { adoptTargets.add(keyOf(target)); waiting.push({ s, why: `改名为 ${path.basename(target.path)}` }); }
+    else if (inPending) waiting.push({ s, why: '内容在待总结的文件里，复用后再删' });
+    else orphans.push(s);
+  }
+
+  const queue = pending.filter(f => !recent(f))
+    .map(f => adoptTargets.has(keyOf(f)) ? { ...f, why: '改名后的原对话' } : f)
+    .sort((a, b) => (adoptTargets.has(keyOf(b)) - adoptTargets.has(keyOf(a))) || b.mtimeMs - a.mtimeMs);
+  return { orphans, waiting, queue };
+}
+
+function applyOrphans(plan, preview) {
   const out = [];
-  const seen = new Set();
-
-  for (const name of states) {
-    const sessionId = name.slice(0, -5);
-    if (!UUID.test(sessionId)) continue;          // 跳过非会话文件
-    seen.add(sessionId);
-
-    let state = {};
-    try { state = JSON.parse(fs.readFileSync(path.join(STATE_DIR, name), 'utf8')); } catch { continue; }
-
-    // 原始记录还在，什么都不做
-    if (alive.has(sessionId.toLowerCase()) || (state.transcript && fs.existsSync(state.transcript))) continue;
-
+  for (const w of plan.waiting) out.push(`保留：${w.s.title || w.s.key.slice(0, 8)}（${w.why}）`);
+  for (const s of plan.orphans) {
+    // 没生成过 md 的状态（内容太少被跳过的）直接清掉
+    if (!s.file) { if (!preview) removeState(s.key); continue; }
+    if (!DELETE_WITH_TRANSCRIPT) { out.push(`原始记录已删除，总结保留（deleteWithTranscript 未开启）：${path.basename(s.file)}`); continue; }
     // 归属校验不过就不动它，宁可漏删也不误删
-    if (!isOwnedSummary(state.file, sessionId)) {
-      out.push(`跳过（无法确认归属）：${state.title || sessionId.slice(0, 8)}`);
+    if (!isOwnedSummary(s.file, s.key)) {
+      if (!exists(s.file)) { if (!preview) removeState(s.key); continue; }
+      out.push(`跳过（无法确认归属）：${s.title || s.key.slice(0, 8)}`);
       continue;
     }
-
-    const md = state.file;
-    if (preview) { out.push(`将删除：${path.basename(md)}`); continue; }
-
+    if (preview) { out.push(`将删除：${path.basename(s.file)}`); continue; }
     try {
-      fs.unlinkSync(md);
-      try { fs.unlinkSync(path.join(STATE_DIR, name)); } catch {}
-      try { fs.unlinkSync(path.join(STATE_DIR, `${sessionId}.lock`)); } catch {}
-      dropIndex(sessionId);
-      log(`清理孤儿总结 session=${sessionId} ${path.basename(md)}`);
-      out.push(`已删除：${path.basename(md)}`);
+      fs.unlinkSync(s.file);
+      removeState(s.key);
+      dropIndex(s.key);
+      log(`清理孤儿总结 key=${s.key} ${path.basename(s.file)}`);
+      out.push(`已删除：${path.basename(s.file)}`);
     } catch (e) {
-      out.push(`删除失败：${path.basename(md)} ${e.message}`);
+      out.push(`删除失败：${path.basename(s.file)} ${e.message}`);
     }
   }
-
-  // 没有登记状态的老总结不靠文件名猜，只提示
-  let legacy = [];
-  try {
-    const known = new Set([...seen, ...alive].map(id => id.slice(0, 8).toLowerCase()));
-    legacy = fs.readdirSync(SUMMARY_DIR)
-      .filter(f => /_[0-9a-f]{8}\.md$/.test(f) && !known.has(f.slice(-11, -3).toLowerCase()));
-  } catch {}
-
-  if (!out.length) {
-    return legacy.length
-      ? `没有可清理的总结。另有 ${legacy.length} 个文件没有登记状态，无法确认归属，未处理。`
-      : '没有孤儿总结，原始记录都还在';
-  }
-  if (legacy.length) out.push('', `另有 ${legacy.length} 个没有登记状态的 md，无法确认归属，未处理。`);
-  if (preview) out.push('', '以上是预览，未删除任何文件。加 --yes 才真正删除。');
-  return out.join('\n');
-}
-
-// 从 INDEX.md 里去掉某个对话那一行
-function dropIndex(sessionId) {
-  const idx = path.join(SUMMARY_DIR, 'INDEX.md');
-  let content = '';
-  try { content = fs.readFileSync(idx, 'utf8'); } catch { return; }
-  const sid = `<!-- sid:${sessionId.slice(0, 8)} -->`;
-  const kept = content.split('\n').filter(l => !l.includes(sid));
-  if (kept.length === content.split('\n').length) return;
-  fs.writeFileSync(idx, kept.join('\n'), 'utf8');
-}
-
-// 只取用户和助手的文字内容；fromLine 之前的行已总结过
-function parseTranscript(file, fromLine) {
-  const raw = fs.readFileSync(file, 'utf8');
-  const lines = raw.split('\n');
-  if (!raw.endsWith('\n')) lines.pop();         // 最后一行可能还没写完
-  const r = { title: '', firstUser: '', firstTs: '', cwd: '', messages: [], files: [], totalLines: lines.length };
-  lines.forEach((line, i) => {
-    let o; try { o = JSON.parse(line); } catch { return; }
-    if (o.type === 'ai-title' && o.aiTitle) r.title = o.aiTitle;
-    if (o.type !== 'user' && o.type !== 'assistant') return;
-    if (o.isSidechain || o.isMeta || !o.message) return;
-    if (!r.firstTs && o.timestamp) r.firstTs = o.timestamp;
-    if (!r.cwd && o.cwd) r.cwd = o.cwd;
-    const text = extractText(o.message.content);
-    // 记录本次新增内容里碰过的文件，供文件头「涉及文件」汇总
-    if (i >= fromLine && o.message.tool_use_result === undefined && Array.isArray(o.message.content)) {
-      for (const b of o.message.content) {
-        if (!b || b.type !== 'tool_use' || !b.input) continue;
-        const p = b.input.file_path || b.input.path || b.input.notebook_path;
-        if (p && typeof p === 'string') r.files.push(p);
-      }
-    }
-    if (!text) return;
-    if (o.type === 'user' && !r.firstUser) r.firstUser = text;
-    if (i >= fromLine) r.messages.push(`【${o.type === 'user' ? '用户' : '助手'}】${text}`);
-  });
-  return r;
-}
-
-function extractText(content) {
-  let s = typeof content === 'string' ? content
-    : Array.isArray(content) ? content.filter(b => b && b.type === 'text').map(b => b.text).join('\n') : '';
-  s = s.replace(/<(system-reminder|local-command-caveat|local-command-stdout|command-name|command-message|command-args)>[\s\S]*?<\/\1>/g, '')
-  return s.trim();
+  return out;
 }
 
 // 日期_项目_标题_8位ID.md；项目取两级并去掉分隔斜杠，便于跨项目浏览时一眼看出归属
-function buildFileName(t, sessionId, title, cwd) {
-  const d = t.firstTs ? new Date(t.firstTs) : new Date();
+function buildFileName(info, key, title, cwd) {
+  const d = info.firstTs ? new Date(info.firstTs) : new Date();
   const date = fmtTime(d).slice(0, 10);
-  const proj = projectTag(cwd || t.cwd).replace(/\s*\/\s*/g, '-')
+  const proj = projectTag(cwd || info.cwd).replace(/\s*\/\s*/g, '-')
     .replace(/[\\:*?"<>|\r\n\t]/g, ' ').replace(/\s+/g, ' ').trim();
-  const name = (title || t.title || t.firstUser.slice(0, 20) || '未命名对话')
+  const name = (title || info.aiTitle || (info.firstUser || '').slice(0, 20) || '未命名对话')
     .replace(/[\\/:*?"<>|\r\n\t]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 50);
-  return `${date}_${proj}_${name}_${sessionId.slice(0, 8)}.md`;
+  return `${date}_${proj}_${name}_${key.slice(0, 8)}.md`;
 }
 
-function buildHeader(t, job, title) {
-  const cwd = t.cwd || job.cwd || '';
-  const dir = path.dirname(job.transcript).replace(os.homedir(), '~');
+function buildHeader(info, transcript, key, title, jobCwd) {
+  const cwd = info.cwd || jobCwd || '';
+  const dir = path.dirname(transcript).replace(os.homedir(), '~');
+  const native = stemOf(transcript).toLowerCase() === key.toLowerCase();
   return [
-    `# ${title || t.title || '未命名对话'}`,
+    `# ${title || info.aiTitle || '未命名对话'}`,
     '',
     `- 项目：${projectTag(cwd)}`,
-    `- 对话 ID：${job.sessionId}`,
-    `- 原始记录：${dir}${path.sep}${path.basename(job.transcript)}`,
-    `- 开始时间：${t.firstTs ? fmtTime(new Date(t.firstTs)) : '未知'}`,
-    `- 恢复命令：cd "${cwd}"; claude --resume ${job.sessionId}`,
+    native ? `- 对话 ID：${key}` : `- 对话 ID：${key}（改名/合并的记录，此 ID 只用于总结识别）`,
+    `- 原始记录：${dir}${path.sep}${path.basename(transcript)}`,
+    `- 开始时间：${info.firstTs ? fmtTime(new Date(info.firstTs)) : '未知'}`,
+    native ? `- 恢复命令：cd "${cwd}"; claude --resume ${key}`
+           : `- 恢复方式：cd "${cwd}"; claude --resume，然后在列表里选这条记录`,
     '',
   ].join('\n');
 }
@@ -870,18 +1244,18 @@ Claude Code 事件
    ├── PreCompact（上下文即将压缩）──┐
    ├── SessionEnd（退出/登出/clear）─┤
    ├── /summary 手动命令 ────────────┤
-   └── SessionStart（打开时）────────┤ 仅清孤儿摘要，不写新摘要
+   └── SessionStart（打开时）────────┤ 开场整理：补总结改名/合并/漏掉的记录，按开关清孤儿摘要
                                      ▼
                           hook 入口脚本（同步，<1s）
                                      │ 读 stdin 拿 session_id / transcript_path / cwd
                                      │ 立即 detached spawn 子进程，父进程退出
                                      ▼
                           后台 worker（异步，20~90s）
-                                     │ 加锁 → 读状态 → 增量解析 jsonl
-                                     │ 调 claude -p 生成结构化摘要
+                                     │ 按文件路径加锁 → 找到这个文件的状态 → 从 lastUuid 之后读
+                                     │ 已被别的摘要覆盖的片段直接复用，其余调 claude -p
                                      │ 写入 md / 改名 / 更新索引 / 存状态
                                      ▼
-              ~/.claude/hooks/summary-state/<sid>.json   行号 + 文件名 + 标题 + 原始记录路径
+              ~/.claude/hooks/summary-state/<key>.json   文件路径 + anchor/lastUuid + 大小 + 文件名 + 标题
               <OUTPUT_DIR>/<日期>_<项目>_<标题>_<8位ID>.md
               <OUTPUT_DIR>/INDEX.md
 ```
@@ -894,26 +1268,32 @@ Claude Code 事件
 |---|---|---|
 | `PreCompact` | 上下文自动/手动压缩前 | `自动压缩前` / `手动压缩前` |
 | `SessionEnd` | 退出、登出、`/clear` | `退出时` / `登出时` / `/clear 时` |
-| `SessionStart` | 打开 Claude Code | —（只清理孤儿摘要，不写摘要） |
+| `SessionStart` | 打开 Claude Code | `补充总结`（只用于改名/合并/漏掉的记录，见第 6 节） |
 | 手动命令 | 用户执行 `/summary` | `手动总结` |
 
 **刻意不做的**：不在每次任务结束后总结。那样会写成流水账，文件迅速膨胀。
 
 ### 增量机制
 
-状态文件记录已读到的 jsonl 行号，每轮只读新增部分，首尾相接不重叠。同一段内容不会被总结两次。
+状态文件记录已总结到的最后一条消息 uuid（`lastUuid`），每轮从它后面开始读。改名、合并后行号会变，uuid 不会，所以照样接得上。老版本的状态只有行号，第一次开场整理时会自动补上 uuid。同一段内容不会被总结两次。
 
 ### 标题稳定性
 
 标题存在状态文件里，下一轮连同新增内容一起发给模型，并注明「主题没变就原样输出」。否则模型只看最新一段，会导致每轮都改名。
 
-### 孤儿清理
+### 开场整理（补总结 + 孤儿清理）
 
-`DELETE_WITH_TRANSCRIPT` 为真时，`SessionStart` 派发一个独立后台进程（`--sweep-run`）做三件事：读 `~/.claude/projects` 拿全部存活会话 ID → 逐条比对 `summary-state/<完整UUID>.json` → 没有对应原始记录且归属校验通过的就删。
+`SessionStart` 派发一个独立后台进程（`--sweep-run`），依次：
+
+1. 列出 `~/.claude/projects` 下所有项目目录第一层的 `.jsonl`
+2. 老状态缺 `anchor` / `lastUuid` 的补上（原文件已删的，按会话 ID 去别的文件里找它的内容）
+3. 原始记录不见了的摘要分三类：改名了 → 跟过去；内容在待总结文件里 → 先留着；都不是 → `DELETE_WITH_TRANSCRIPT` 为真时删
+4. 补总结最多 `SCAN_LIMIT` 个文件（改名的优先，其余从新到旧）
+5. 补过总结就再检查一轮，把刚被复用掉的旧摘要删掉
 
 **为什么不用定时任务**：Claude Code 没有常驻进程。装个系统计划任务是另一套要维护、要排障的东西，而用户每次打开 Claude Code 本来就会触发 `SessionStart` —— 顺势扫一遍就够，不需要等待期，也不需要在后台一直挂着。
 
-**为什么 `SessionStart` 放在 `transcript_path` 检查之前**：开场事件不一定带这个字段，先检查就会直接 return，清理永远轮不到执行。
+**为什么 `SessionStart` 放在 `transcript_path` 检查之前**：开场事件不一定带这个字段，先检查就会直接 return，整理永远轮不到执行。
 
 ---
 
@@ -929,7 +1309,7 @@ Claude Code 事件
 | 4 | 标签剥离正则写宽 | 对话里的 HTML / JSX / 代码被整段删掉 | 只匹配已知注入标签，见 `extractText` |
 | 5 | 会话没发消息就退出 | 日志刷满 `ENOENT` 堆栈 | 开头 `fs.existsSync` 检查后安静跳过 |
 | 6 | 变量先用后定义 | `ReferenceError: Cannot access 'out' before initialization` | 先读旧文件 → 调模型 → 最后算文件名 |
-| 7 | 压缩和退出同时触发 | 同一段被总结两次 | `<sid>.lock` 锁文件排队，10 分钟的陈旧锁自动清除 |
+| 7 | 压缩和退出同时触发 | 同一段被总结两次 | 按文件路径加锁（`file-<hash>.lock`）排队，30 分钟的陈旧锁自动清除 |
 | 8 | 内容太少也写 | 堆出一串「本轮无变化」 | `MIN_CHARS = 80` |
 | 9 | 涉及文件混入摘要自身 | 列表越滚越乱 | `path.resolve(p).startsWith(path.resolve(SUMMARY_DIR))` 过滤 |
 | 10 | 子进程递归触发 hook | 无限套娃 | 环境变量 `CC_SUMMARY_CHILD` 拦住 |
@@ -937,6 +1317,9 @@ Claude Code 事件
 | 12 | `SessionStart` 里先检查 `transcript_path` | 开场事件没这个字段，清理永远轮不到执行 | 清理逻辑放在这个检查**之前** |
 | 13 | 按文件名删摘要 | 把总结目录里手写的笔记一起删了 | 只删 state 登记过、正文含完整 UUID 的 `.md` |
 | 14 | 原始记录目录读不到也照删 | 环境异常时清空整个总结目录 | 渐进读取失败就整体放弃，一条 jsonl 都扫不到也放弃 |
+| 15 | 按文件名里的会话 ID 判断记录在不在 | 手动改了 `.jsonl` 的名字，摘要被当成孤儿删掉；`fork6.jsonl` 这类文件永远不被总结 | 按文件内容认：第一条消息 uuid + 已总结到的 uuid，见第 6 节 |
+| 16 | 合并文件从头重新总结 | 几 MB 的合并文件只能截头尾，已有的好摘要白白丢掉 | 片段对得上已有摘要就直接复用，只总结新内容 |
+| 17 | 删了被合并的原文件就立刻删它的摘要 | 合并文件还没总结，内容的摘要就没了 | 内容在待总结文件里时先保留，复用后再删 |
 
 ---
 
